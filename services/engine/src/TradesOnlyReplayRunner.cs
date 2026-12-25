@@ -46,16 +46,22 @@ public sealed class TradesOnlyReplayRunner
     private readonly SimulationConfig _sim;
     private readonly DollarBarsConfig _barCfg;
     private readonly EntryExecMode _entryMode;
+    private readonly bool _contrarian;
+    private readonly int _verticalBars;
 
     public TradesOnlyReplayRunner(
         InstrumentConfig cfg,
         SimulationConfig sim,
-        EntryExecMode entryMode = EntryExecMode.MakerTradeThrough)
+        EntryExecMode entryMode = EntryExecMode.MakerTradeThrough,
+        bool contrarian = false,
+        int? verticalBarsOverride = null)
     {
         _cfg = cfg;
         _sim = sim;
         _barCfg = sim.DollarBars;
         _entryMode = entryMode;
+        _contrarian = contrarian;
+        _verticalBars = verticalBarsOverride ?? sim.DollarBars.VerticalBarrierBars;
     }
 
     /// <summary>
@@ -79,7 +85,8 @@ public sealed class TradesOnlyReplayRunner
         IReadOnlyList<MarketEvent> trades,
         IReadOnlyList<DollarBarRecord> bars,
         IMetaInferenceModel metaModel,
-        string runId)
+        string runId,
+        IReadOnlyList<FundingPoint>? fundingHistory = null)
     {
         var rng = new DeterministicRng(_sim.PrngSeed);
         var accounting = new AccountingEngine(_cfg, _sim, runId);
@@ -96,6 +103,14 @@ public sealed class TradesOnlyReplayRunner
         bool killSwitch = false;
 
         int barIdx = 0;
+        int fundingIdx = 0;
+        if (fundingHistory != null && trades.Count > 0)
+        {
+            long firstTs = trades[0].TsExchangeNs;
+            while (fundingIdx < fundingHistory.Count && fundingHistory[fundingIdx].TsEffectiveNs < firstTs)
+                fundingIdx++;
+        }
+
         int tradesCount = trades.Count;
         int signalsEvaluated = 0;
 
@@ -105,6 +120,19 @@ public sealed class TradesOnlyReplayRunner
             if (tr.Priority != MarketEventKind.Trade) continue;
             long nowNs = tr.TsExchangeNs;
             long tradePx = tr.PriceRaw;
+
+            // 0. Apply any 8h Funding Rate settlement crossed at <= nowNs for open positions
+            if (fundingHistory != null)
+            {
+                while (fundingIdx < fundingHistory.Count && fundingHistory[fundingIdx].TsEffectiveNs <= nowNs)
+                {
+                    if (accounting.NetPositionRaw != 0)
+                    {
+                        accounting.ApplyFundingSettlement(tradePx, fundingHistory[fundingIdx].FundingRateBps);
+                    }
+                    fundingIdx++;
+                }
+            }
 
             // 1. Check pending Entry (TakerMarket immediate on release OR MakerTradeThrough within TTL)
             if (pendingEntry.HasValue)
@@ -151,7 +179,7 @@ public sealed class TradesOnlyReplayRunner
                 Side exitSide = isLong ? Side.Ask : Side.Bid;
                 long exitQty = Math.Abs(accounting.NetPositionRaw);
 
-                bool hitSl = isLong ? (tradePx <= slPriceRaw) : (tradePx >= slPriceRaw);
+                bool hitSl = slPriceRaw > 0 && (isLong ? (tradePx <= slPriceRaw) : (tradePx >= slPriceRaw));
                 if (hitSl)
                 {
                     long fillPx = ApplyTakerSlippage(exitSide, tradePx);
@@ -187,7 +215,7 @@ public sealed class TradesOnlyReplayRunner
                         CheckKillSwitch(accounting, tradePx, ref killSwitch);
                     }
                 }
-                else if (IsTradeThrough(exitSide, tpPriceRaw, tradePx))
+                else if (tpPriceRaw > 0 && IsTradeThrough(exitSide, tpPriceRaw, tradePx))
                 {
                     accounting.ApplyFill(
                         nextOrderId++, exitSide, OrderType.Limit, isMaker: true,
@@ -208,7 +236,7 @@ public sealed class TradesOnlyReplayRunner
                 if (accounting.NetPositionRaw != 0)
                 {
                     barsHeld++;
-                    if (barsHeld >= _barCfg.VerticalBarrierBars && !pendingTimeoutMaker.HasValue)
+                    if (barsHeld >= _verticalBars && !pendingTimeoutMaker.HasValue)
                     {
                         bool isLong = accounting.NetPositionRaw > 0;
                         Side exitSide = isLong ? Side.Ask : Side.Bid;
@@ -237,7 +265,8 @@ public sealed class TradesOnlyReplayRunner
                 double probTp = metaModel.PredictMetaProb(in bar);
                 if (probTp < _barCfg.MetaProbThreshold) continue;
 
-                Side entrySide = bar.PrimarySignal > 0 ? Side.Bid : Side.Ask;
+                int effectiveSig = _contrarian ? -bar.PrimarySignal : bar.PrimarySignal;
+                Side entrySide = effectiveSig > 0 ? Side.Bid : Side.Ask;
                 long entryJitter = _cfg.JitterNs > 0 ? rng.NextInt64Inclusive(_cfg.JitterNs) : 0;
                 long entryDec = bar.TsVisibleNs;
                 long entryRel = entryDec + _cfg.OrderLatencyNs + entryJitter;
@@ -301,18 +330,25 @@ public sealed class TradesOnlyReplayRunner
             : 0.0004;
         long minTpDelta = (long)Math.Ceiling(entryPx * (3.0 * rtCostFrac));
         long atrRaw = (long)Math.Round(atr12F64 * _cfg.PriceScale);
-        long tpDelta = Math.Max(minTpDelta, (long)Math.Round(meta.K1Tp * atrRaw));
-        long slDelta = Math.Max(_cfg.TickSizeRaw * 2, (long)Math.Round(meta.K2Sl * atrRaw));
 
-        if (entrySide == Side.Bid)
+        if (meta.K1Tp > 0)
         {
-            tpPriceRaw = entryPx + tpDelta;
-            slPriceRaw = Math.Max(_cfg.TickSizeRaw, entryPx - slDelta);
+            long tpDelta = Math.Max(minTpDelta, (long)Math.Round(meta.K1Tp * atrRaw));
+            tpPriceRaw = entrySide == Side.Bid ? entryPx + tpDelta : Math.Max(_cfg.TickSizeRaw, entryPx - tpDelta);
         }
         else
         {
-            tpPriceRaw = Math.Max(_cfg.TickSizeRaw, entryPx - tpDelta);
-            slPriceRaw = entryPx + slDelta;
+            tpPriceRaw = 0;
+        }
+
+        if (meta.K2Sl > 0)
+        {
+            long slDelta = Math.Max(_cfg.TickSizeRaw * 2, (long)Math.Round(meta.K2Sl * atrRaw));
+            slPriceRaw = entrySide == Side.Bid ? Math.Max(_cfg.TickSizeRaw, entryPx - slDelta) : entryPx + slDelta;
+        }
+        else
+        {
+            slPriceRaw = 0;
         }
     }
 

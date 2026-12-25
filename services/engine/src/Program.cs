@@ -150,6 +150,11 @@ switch (command)
         Array.Sort(dateList, StringComparer.Ordinal);
 
         bool bypassMeta = args.Contains("--bypass-meta");
+        bool contrarian = args.Contains("--contrarian");
+        double k1Tp = double.Parse(GetArg(args, "--k1-tp", "2.0")!, System.Globalization.CultureInfo.InvariantCulture);
+        double k2Sl = double.Parse(GetArg(args, "--k2-sl", "1.0")!, System.Globalization.CultureInfo.InvariantCulture);
+        int verticalBars = int.Parse(GetArg(args, "--vertical-bars", simCfg.DollarBars.VerticalBarrierBars.ToString())!);
+
         string entryModeArg = GetArg(args, "--entry-exec-mode", "maker_trade_through")!;
         var entryMode = entryModeArg.Equals("taker_market", StringComparison.OrdinalIgnoreCase)
             ? EntryExecMode.TakerMarket
@@ -159,7 +164,7 @@ switch (command)
         var fundingHistory = await DollarBarBuilder.ReadFundingHistoryAsync(fundingPath);
 
         using IMetaInferenceModel metaModel = bypassMeta
-            ? new BypassMetaModel(k1Tp: 2.0, k2Sl: 1.0)
+            ? new BypassMetaModel(k1Tp: k1Tp, k2Sl: k2Sl)
             : new OnnxInferenceModel(
                 Path.Combine(dataDir, "models", $"{modelPrefix}.onnx"),
                 Path.Combine(dataDir, "models", $"{modelPrefix}.meta.json"));
@@ -177,7 +182,7 @@ switch (command)
             {
                 string wTrPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={wd}");
                 var wTrades = await StreamMerger.ReadTradeEventsAsync(wTrPath);
-                wTrades.Sort(StreamMerger.CompareMarketEvents);
+                EnsureSorted(wTrades);
                 Int128 wNotional = DollarBarBuilder.ComputeDayTotalNotional(instCfg, wTrades);
                 var lookback = prevDailyNotionals.Count > simCfg.DollarBars.ThresholdLookbackDays
                     ? prevDailyNotionals.GetRange(prevDailyNotionals.Count - simCfg.DollarBars.ThresholdLookbackDays, simCfg.DollarBars.ThresholdLookbackDays)
@@ -190,9 +195,10 @@ switch (command)
             }
         }
 
-        var runner = new TradesOnlyReplayRunner(instCfg, simCfg, entryMode);
+        var runner = new TradesOnlyReplayRunner(instCfg, simCfg, entryMode, contrarian, verticalBars);
         int totalSignals = 0;
         int totalEntriesFilled = 0;
+        Int128 totalFundingQuote = 0;
         foreach (var d in dateList)
         {
             string trPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={d}");
@@ -211,11 +217,12 @@ switch (command)
             if (dayNotional > 0) prevDailyNotionals.Add(dayNotional);
 
             string dayRunId = dateList.Length == 1 ? runId : $"{runId}_{d.Replace("-", "")}";
-            var (summary, accounting) = runner.RunDayReplay(trades, bars, metaModel, dayRunId);
+            var (summary, accounting) = runner.RunDayReplay(trades, bars, metaModel, dayRunId, fundingHistory);
 
             int dayEntries = accounting.Fills.Count(f => f.ExitReason == "ENTRY");
             totalSignals += summary.FeaturesSampled;
             totalEntriesFilled += dayEntries;
+            totalFundingQuote += accounting.TotalFundingQuoteRaw;
 
             string resDir = Path.Combine(dataDir, "results", $"run_id={dayRunId}");
             await ParquetWriters.WriteFillsAsync(Path.Combine(resDir, "fills.parquet"), accounting.Fills);
@@ -223,7 +230,8 @@ switch (command)
             Console.WriteLine($"[replay-bars:{entryMode}] {d}: Trades={summary.EventsProcessed:N0}, PrimarySignals={summary.FeaturesSampled}, EntriesFilled={dayEntries}, TotalFills={summary.TotalFills}, MaxDD={summary.MaxDrawdownBps}bps");
         }
         double fillRate = totalSignals > 0 ? (100.0 * totalEntriesFilled / totalSignals) : 0.0;
-        Console.WriteLine($"[replay-bars:{entryMode}] TOTAL: PrimarySignals={totalSignals}, EntriesFilled={totalEntriesFilled}, EntryFillRate={fillRate:F1}%");
+        double fundingUsd = (double)totalFundingQuote / instCfg.QuoteScale;
+        Console.WriteLine($"[replay-bars:{entryMode}] TOTAL: PrimarySignals={totalSignals}, EntriesFilled={totalEntriesFilled}, EntryFillRate={fillRate:F1}%, NetFunding={fundingUsd:F6}");
         return 0;
     }
 

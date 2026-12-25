@@ -495,6 +495,32 @@ public class EngineAcceptanceTests
         Assert.Equal(22 * sec, acc.Fills[0].TsExecutionNs); // Filled at 22s (99.99), NOT 21s (100.00)!
     }
 
+    // 13. 8h Perpetual Funding Rate Settlement Accounting
+    [Fact]
+    public void Test13_FundingSettlementAccounting()
+    {
+        var (inst, sim, _) = LoadConfigs();
+        var eth = inst["ETHUSDT_PERP"];
+        var accLong = new AccountingEngine(eth, sim, "fund_long");
+        var accShort = new AccountingEngine(eth, sim, "fund_short");
+
+        long price = 2000 * eth.PriceScale; // $2,000 ETH
+        long qty = eth.QtyScale;            // 1.0 ETH -> notional = $2,000
+
+        // Open Long 1 ETH and Short 1 ETH
+        accLong.ApplyFill(1, Side.Bid, OrderType.Limit, true, price, qty, price, 0, 0, 0, 0, ExitReason.Entry);
+        accShort.ApplyFill(2, Side.Ask, OrderType.Limit, true, price, qty, price, 0, 0, 0, 0, ExitReason.Entry);
+
+        // Positive funding rate of +1.00 bps (0.01% of $2,000 = $0.20): Long pays -$0.20, Short receives +$0.20
+        Int128 longFund = accLong.ApplyFundingSettlement(price, fundingRateBps: 1.0f);
+        Int128 shortFund = accShort.ApplyFundingSettlement(price, fundingRateBps: 1.0f);
+
+        Assert.Equal(-(Int128)(20_000_000L), longFund);  // -$0.20 * 10^8
+        Assert.Equal((Int128)(20_000_000L), shortFund);  // +$0.20 * 10^8
+        Assert.Equal(longFund, accLong.TotalFundingQuoteRaw);
+        Assert.Equal(shortFund, accShort.TotalFundingQuoteRaw);
+    }
+
     private sealed class AlwaysApproveMetaModel : IMetaInferenceModel
     {
         public ModelMetadata Metadata { get; } = new() { K1Tp = 2.0, K2Sl = 1.0, Classes = new() { 0, 1 } };

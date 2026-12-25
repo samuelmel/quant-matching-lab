@@ -42,6 +42,7 @@ public sealed class AccountingEngine
     public Int128 InitialEquityQuoteRaw { get; }
     public Int128 RealizedPnlQuoteRaw { get; private set; }
     public Int128 TotalFeesQuoteRaw { get; private set; }
+    public Int128 TotalFundingQuoteRaw { get; private set; }
     public Int128 PeakEquityQuoteRaw { get; private set; }
     public long NetPositionRaw { get; private set; }
     public long AvgEntryPriceRaw { get; private set; }
@@ -57,6 +58,34 @@ public sealed class AccountingEngine
         _runId = runId;
         InitialEquityQuoteRaw = cfg.InitialEquityQuoteRaw(sim);
         PeakEquityQuoteRaw = InitialEquityQuoteRaw;
+    }
+
+    /// <summary>
+    /// Applies an 8h perpetual Funding Rate settlement to any open position:
+    ///   - Positive funding_rate_bps: Long pays (-), Short receives (+)
+    ///   - Negative funding_rate_bps: Long receives (+), Short pays (-)
+    /// Uses Int128 arithmetic with conservative rounding against the bot.
+    /// </summary>
+    public Int128 ApplyFundingSettlement(long markPriceRaw, float fundingRateBps)
+    {
+        if (NetPositionRaw == 0 || _cfg.AssetClass != AssetClass.CryptoPerp || markPriceRaw <= 0)
+            return 0;
+
+        Int128 notional = FixedPoint.CalcNotionalQuoteRaw(_cfg, markPriceRaw, Math.Abs(NetPositionRaw));
+        // Convert bps to ppm (1 bp = 100 ppm) as integer
+        long ratePpm = (long)Math.Round(fundingRateBps * 100.0);
+        if (ratePpm == 0) return 0;
+
+        // Long (NetPositionRaw > 0) pays positive funding; Short (NetPositionRaw < 0) receives positive funding
+        bool botPays = (NetPositionRaw > 0 && ratePpm > 0) || (NetPositionRaw < 0 && ratePpm < 0);
+        Int128 absRatePpm = Math.Abs(ratePpm);
+        Int128 amount = botPays
+            ? -FixedPoint.DivCeil(notional * absRatePpm, 1_000_000)
+            : FixedPoint.DivFloor(notional * absRatePpm, 1_000_000);
+
+        TotalFundingQuoteRaw += amount;
+        RealizedPnlQuoteRaw += amount;
+        return amount;
     }
 
     public FillRecord ApplyFill(
