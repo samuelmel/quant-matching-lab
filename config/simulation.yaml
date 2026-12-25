@@ -1,0 +1,28 @@
+simulation:
+  prng_seed: 42
+  initial_equity_units: 10000            # 10.000 USDT / BRL / USD conforme o ativo
+  equity_snapshot_interval_ms: 1000
+  queue_cancel_policy: "conservative"    # Padrao oficial (evita erro de dessincronizacao L2 vs aggTrade)
+  shadow_ttl_ms: 750                     # Retencao da liquidez consumida pelo bot no nivel
+
+  sampling:
+    sample_policy: "on_bbo_or_top10_change"
+    min_sample_interval_ms: 250          # Regido por ts_visible_ns (nunca wall-clock)
+
+  execution:
+    entry_mode: "maker_bbo"              # Maker-First: prioriza entrada passiva no BBO
+    prob_threshold_maker: 0.58           # Probabilidade minima para entrada passiva (Maker)
+    prob_threshold_taker: 0.99           # Quase desativa entrada Taker (evita pagar 0.05% + spread)
+    maker_cancel_replace_ms: 3000        # Reposiciona ordem passiva se BBO fugir
+    maker_max_replaces: 2                # Cancela definitivamente apos N tentativas
+    maker_entry_ttl_ms: 15000            # Expira entrada passiva nao preenchida em 15s (nunca persegue a mercado)
+    stop_loss_order_type: "taker_market" # Stop sempre garante saida via Market
+    take_profit_order_type: "maker_bbo"  # TP passivo para capturar taxa Maker (0.02%)
+    vertical_barrier_order_type: "maker_bbo" # Timeout tenta sair como Maker primeiro (reduz 95% Taker)
+    cooldown_after_exit_ms: 60000        # Cooldown de 60s apos fechar posicao (evita entradas correlacionadas)
+
+  risk:
+    max_open_orders: 4
+    max_bbo_participation_ppm: 100000    # Maximo 10% do volume real no topo do livro
+    max_daily_drawdown_bps: 300          # Kill switch em -3.00% mark-to-market
+    max_consecutive_stops: 3             # Trava diaria apos 3 stop-losses consecutivos

@@ -1,0 +1,26 @@
+calendars:
+  B3:
+    - "2026-01-01" # Confraternizacao Universal
+    - "2026-02-16" # Carnaval
+    - "2026-02-17" # Carnaval
+    - "2026-04-03" # Sexta-Feira Santa
+    - "2026-04-21" # Tiradentes
+    - "2026-05-01" # Dia do Trabalho
+    - "2026-06-04" # Corpus Christi
+    - "2026-09-07" # Independencia
+    - "2026-10-12" # Nossa Senhora Aparecida
+    - "2026-11-02" # Finados
+    - "2026-11-15" # Proclamacao da Republica
+    - "2026-11-20" # Consciencia Negra
+    - "2026-12-25" # Natal
+  NYSE:
+    - "2026-01-01"
+    - "2026-01-19"
+    - "2026-02-16"
+    - "2026-04-03"
+    - "2026-05-25"
+    - "2026-06-19"
+    - "2026-07-03"
+    - "2026-09-07"
+    - "2026-11-26"
+    - "2026-12-25"

@@ -1,0 +1,22 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# .NET build artifacts
+services/engine/**/bin/
+services/engine/**/obj/
+*.user
+*.suo
+
+# Runtime & large market data Parquet / ONNX artifacts
+data/raw/
+data/features/
+data/models/
+data/results/
+run/
+*.parquet
+*.onnx
+*.zip
+*.csv.gz

@@ -1,0 +1,43 @@
+version: "3.9"
+
+networks:
+  quant_net:
+    driver: bridge
+
+services:
+  engine:
+    build:
+      context: ./services/engine
+      dockerfile: Containerfile
+    container_name: quant_engine
+    networks:
+      - quant_net
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./run:/app/run
+    command: ["replay", "--symbol", "BTCUSDT_PERP", "--date", "2026-12-24", "--run-id", "baseline_001"]
+
+  connectors:
+    build:
+      context: ./services/connectors
+      dockerfile: Containerfile
+    container_name: quant_connectors
+    networks:
+      - quant_net
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+    profiles: ["collect"]
+
+  ml_pipeline:
+    build:
+      context: ./services/ml_pipeline
+      dockerfile: Containerfile
+    container_name: quant_ml
+    networks:
+      - quant_net
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+    profiles: ["train", "report"]

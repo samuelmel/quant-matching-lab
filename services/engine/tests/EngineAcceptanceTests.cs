@@ -1,0 +1,389 @@
+using System.Security.Cryptography;
+using QuantEngine;
+using Xunit;
+
+namespace QuantEngine.Tests;
+
+internal sealed class MockInferenceModel : IInferenceModel
+{
+    private readonly Func<FeatureRow, ModelPrediction> _fn;
+    public ModelMetadata Metadata { get; }
+
+    public MockInferenceModel(Func<FeatureRow, ModelPrediction> fn, double k1 = 2.0, double k2 = 1.5, long maxHoldS = 60)
+    {
+        _fn = fn;
+        Metadata = new ModelMetadata
+        {
+            Symbol = "MOCK",
+            Features = new List<string> { "obi_l1" },
+            K1Tp = k1,
+            K2Sl = k2,
+            MaxHoldS = maxHoldS
+        };
+    }
+
+    public ModelPrediction Predict(in FeatureRow row) => _fn(row);
+    public void Dispose() { }
+}
+
+public class EngineAcceptanceTests
+{
+    private static string ConfigDir => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../config"));
+
+    private static (Dictionary<string, InstrumentConfig> Instruments, SimulationConfig Sim, HolidayCalendar Holidays) LoadConfigs()
+    {
+        var inst = ConfigLoader.LoadInstruments(Path.Combine(ConfigDir, "instruments.yaml"));
+        var sim = ConfigLoader.LoadSimulation(Path.Combine(ConfigDir, "simulation.yaml"));
+        var hol = HolidayCalendar.Load(Path.Combine(ConfigDir, "holidays.yaml"));
+        return (inst, sim, hol);
+    }
+
+    private static string Sha256File(string path)
+    {
+        using var sha = SHA256.Create();
+        using var fs = File.OpenRead(path);
+        return Convert.ToHexString(sha.ComputeHash(fs));
+    }
+
+    // 1. Aritmetica Int128 por Classe de Ativo
+    [Fact]
+    public void Test01_Int128ArithmeticByAssetClass_NoOverflowAndConservativeRounding()
+    {
+        var (inst, _, _) = LoadConfigs();
+
+        // BTCUSDT_PERP: 10 BTC at $150,000 (price_scale = 10^8, qty_scale = 10^8)
+        var btc = inst["BTCUSDT_PERP"];
+        long btcPrice = 150_000L * btc.PriceScale;
+        long btcQty = 10L * btc.QtyScale;
+        Int128 btcNotional = FixedPoint.CalcNotionalQuoteRaw(btc, btcPrice, btcQty);
+        Assert.Equal((Int128)1_500_000 * btc.QuoteScale, btcNotional);
+
+        Int128 btcTakerFee = FixedPoint.CalcFeeQuoteRaw(btc, btcPrice, btcQty, isMaker: false);
+        Assert.Equal((Int128)750 * btc.QuoteScale, btcTakerFee); // 0.05% of $1.5M = $750
+
+        Int128 btcMakerFee = FixedPoint.CalcFeeQuoteRaw(btc, btcPrice, btcQty, isMaker: true);
+        Assert.Equal((Int128)300 * btc.QuoteScale, btcMakerFee); // 0.02% of $1.5M = $300
+
+        Int128 btcPnl = FixedPoint.CalcPnlQuoteRaw(btc, btcPrice, btcPrice + 100L * btc.PriceScale, btcQty);
+        Assert.Equal((Int128)1_000 * btc.QuoteScale, btcPnl);
+
+        // WIN_FUT: 5 contracts moving +150 points, point_value = R$ 0.20 -> R$ 150.00
+        var win = inst["WIN_FUT"];
+        Int128 winPnl = FixedPoint.CalcPnlQuoteRaw(win, 130_000 * win.PriceScale, 130_150 * win.PriceScale, 5);
+        Assert.Equal((Int128)150 * win.QuoteScale, winPnl);
+        Int128 winFee = FixedPoint.CalcFeeQuoteRaw(win, 130_000 * win.PriceScale, 5, isMaker: false);
+        Assert.Equal((Int128)12_500, winFee); // 5 * R$ 0.25 = R$ 1.25 * 10^4
+
+        // EURUSD: 2 micro-lots (200 raw = 2,000 EUR) moving +12 pips (120 pipetes) -> $2.40
+        var fx = inst["EURUSD"];
+        Int128 fxPnl = FixedPoint.CalcPnlQuoteRaw(fx, 110_000, 110_120, 200);
+        Assert.Equal((Int128)24_000, fxPnl); // $2.40 * 10^4
+        Int128 fxFee = FixedPoint.CalcFeeQuoteRaw(fx, 110_000, 200, isMaker: false);
+        Assert.Equal((Int128)700, fxFee); // $0.07 * 10^4
+
+        // Conservative rounding
+        Assert.Equal((Int128)1, FixedPoint.DivCeil(1, 1_000_000));
+        Assert.Equal((Int128)(-1), FixedPoint.DivFloor(-1, 100));
+    }
+
+    // 2. Normalizacao de Capital e Risco por Ativo
+    [Fact]
+    public void Test02_CapitalNormalizationAndPerAssetRiskLimits()
+    {
+        var (inst, sim, _) = LoadConfigs();
+        var btc = inst["BTCUSDT_PERP"];
+        var win = inst["WIN_FUT"];
+
+        Assert.Equal((Int128)10_000 * btc.QuoteScale, btc.InitialEquityQuoteRaw(sim));
+        Assert.Equal((Int128)10_000 * win.QuoteScale, win.InitialEquityQuoteRaw(sim));
+        Assert.Equal(5_000_000L, btc.MaxPositionRaw); // 0.05 BTC
+        Assert.Equal(5L, win.MaxPositionRaw);         // 5 contracts
+    }
+
+    // 3. Cancelamento O(1) no meio da fila e integridade do BotBook (Slab/Arena)
+    [Fact]
+    public void Test03_BotBook_O1MiddleCancel_PreservesFifoAndPointers()
+    {
+        var botBook = new BotBook(QueueCancelPolicy.Conservative);
+        botBook.AddPassiveOrder(1, Side.Bid, 100, 10, 0, 0, 0, ExitReason.Entry);
+        botBook.AddPassiveOrder(2, Side.Bid, 100, 20, 0, 0, 0, ExitReason.Entry);
+        botBook.AddPassiveOrder(3, Side.Bid, 100, 30, 0, 0, 0, ExitReason.Entry);
+
+        Assert.Equal(3, botBook.OpenOrderCount);
+        Assert.True(botBook.CancelOrder(2)); // O(1) cancel in middle
+        Assert.False(botBook.CancelOrder(2)); // Already removed
+        Assert.Equal(2, botBook.OpenOrderCount);
+
+        var remaining = botBook.GetLevelOrderIds(Side.Bid, 100);
+        Assert.Equal(new ulong[] { 1, 3 }, remaining);
+
+        // Trade of 15 fills order 1 (10) and 5 of order 3 (leaving 25)
+        var fills = botBook.OnMarketTrade(100, 15, 1000, 500, 500);
+        Assert.Equal(2, fills.Count);
+        Assert.Equal(1UL, fills[0].OrderId);
+        Assert.Equal(10L, fills[0].FillQtyRaw);
+        Assert.True(fills[0].FullyFilled);
+        Assert.Equal(3UL, fills[1].OrderId);
+        Assert.Equal(5L, fills[1].FillQtyRaw);
+        Assert.False(fills[1].FullyFilled);
+    }
+
+    // 4. Determinismo SHA-256 Bit-a-Bit no Replay
+    [Fact]
+    public async Task Test04_BitForBitSha256DeterminismInReplay()
+    {
+        var (inst, sim, hol) = LoadConfigs();
+        var btc = inst["BTCUSDT_PERP"];
+        var events = BuildSyntheticBtcStream(btc, 1_700_000_000_000_000_000L, 40);
+
+        var model1 = new MockInferenceModel(f => f.ObiL1 > 0 ? new ModelPrediction(0.1, 0.1, 0.8) : new ModelPrediction(0.8, 0.1, 0.1));
+        var model2 = new MockInferenceModel(f => f.ObiL1 > 0 ? new ModelPrediction(0.1, 0.1, 0.8) : new ModelPrediction(0.8, 0.1, 0.1));
+
+        var runner1 = new ReplayRunner(btc, sim, hol);
+        var runner2 = new ReplayRunner(btc, sim, hol);
+
+        var (_, acc1) = runner1.RunReplay(events, model1, "det_test");
+        var (_, acc2) = runner2.RunReplay(events, model2, "det_test");
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"quant_det_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string f1 = Path.Combine(tmpDir, "fills_1.parquet");
+            string f2 = Path.Combine(tmpDir, "fills_2.parquet");
+            string e1 = Path.Combine(tmpDir, "eq_1.parquet");
+            string e2 = Path.Combine(tmpDir, "eq_2.parquet");
+
+            await ParquetWriters.WriteFillsAsync(f1, acc1.Fills);
+            await ParquetWriters.WriteFillsAsync(f2, acc2.Fills);
+            await ParquetWriters.WriteEquityCurveAsync(e1, acc1.EquitySnapshots);
+            await ParquetWriters.WriteEquityCurveAsync(e2, acc2.EquitySnapshots);
+
+            Assert.True(acc1.Fills.Count > 0, "Expected at least one fill in determinism test");
+            Assert.Equal(Sha256File(f1), Sha256File(f2));
+            Assert.Equal(Sha256File(e1), Sha256File(e2));
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    // 5. Latencia Completa + in_flight + CancelReject(ALREADY_FILLED)
+    [Fact]
+    public void Test05_BidirectionalLatency_InFlightAndCancelReject()
+    {
+        var (inst, sim, hol) = LoadConfigs();
+        var btc = inst["BTCUSDT_PERP"];
+        // Force zero jitter for exact timestamp assertions
+        var deterministicBtc = new InstrumentConfig
+        {
+            Symbol = btc.Symbol,
+            AssetClass = btc.AssetClass,
+            AllowShort = btc.AllowShort,
+            BookCapability = btc.BookCapability,
+            PriceScale = btc.PriceScale,
+            QtyScale = btc.QtyScale,
+            QuoteScale = btc.QuoteScale,
+            TickSizeRaw = btc.TickSizeRaw,
+            LotStepRaw = btc.LotStepRaw,
+            OrderQtyRaw = btc.OrderQtyRaw,
+            MaxPositionRaw = btc.MaxPositionRaw,
+            FeeModel = btc.FeeModel,
+            MakerFeePpm = btc.MakerFeePpm,
+            TakerFeePpm = btc.TakerFeePpm,
+            TimeZone = btc.TimeZone,
+            Is24x7 = true,
+            FeedLatencyNs = 25_000_000L,  // 25ms
+            OrderLatencyNs = 25_000_000L, // 25ms
+            JitterNs = 0
+        };
+
+        long ms = 1_000_000L;
+        long t0 = 1_000L * ms;
+        var queues = new DelayQueues(42, deterministicBtc.FeedLatencyNs, deterministicBtc.OrderLatencyNs, 0);
+        var botBook = new BotBook();
+
+        // Market event at t = 1000ms -> visible to strategy at 1025ms -> order released at 1050ms
+        long tsVisible = t0 + deterministicBtc.FeedLatencyNs;
+        Assert.Equal(1025L * ms, tsVisible);
+
+        long releaseTs = queues.ScheduleOrder(CommandKind.NewOrder, 1, Side.Bid, OrderType.Market, 0, btc.OrderQtyRaw, tsVisible, ExitReason.Entry);
+        Assert.Equal(1050L * ms, releaseTs);
+
+        // Before 1050ms, order cannot be dequeued
+        Assert.False(queues.TryDequeueOrderDue(1049L * ms, out _));
+        Assert.True(queues.TryDequeueOrderDue(1050L * ms, out var execCmd));
+        Assert.Equal(1UL, execCmd.OrderId);
+
+        // Fill executes at 1050ms -> visible to strategy at 1075ms
+        long fillVisibleTs = queues.ScheduleReturn(ReturnEventKind.Fill, 1, Side.Bid, 100_000 * btc.PriceScale, btc.OrderQtyRaw, false, true, 1050L * ms, ExitReason.Entry);
+        Assert.Equal(1075L * ms, fillVisibleTs);
+
+        // Bot sends CancelOrder at 1055ms (before seeing Fill at 1075ms) -> arrives at exchange at 1080ms
+        long cancelRelease = queues.ScheduleOrder(CommandKind.CancelOrder, 1, Side.Bid, OrderType.Limit, 0, 0, 1055L * ms, ExitReason.Entry);
+        Assert.Equal(1080L * ms, cancelRelease);
+
+        // Exchange processes cancel at 1080ms -> order is not in BotBook (already filled!) -> CancelReject(AlreadyFilled)
+        Assert.True(queues.TryDequeueOrderDue(1080L * ms, out var cancelCmd));
+        Assert.False(botBook.CancelOrder(cancelCmd.OrderId));
+        queues.ScheduleReturn(ReturnEventKind.CancelReject, cancelCmd.OrderId, cancelCmd.Side, 0, 0, false, false, 1080L * ms, ExitReason.Entry, RejectReason.AlreadyFilled);
+
+        Assert.True(queues.TryDequeueReturnDue(1075L * ms, out var fillRet));
+        Assert.Equal(ReturnEventKind.Fill, fillRet.Kind);
+        Assert.True(queues.TryDequeueReturnDue(1105L * ms, out var cancelRej));
+        Assert.Equal(ReturnEventKind.CancelReject, cancelRej.Kind);
+        Assert.Equal(RejectReason.AlreadyFilled, cancelRej.RejectReason);
+    }
+
+    // 6. Shadow Depletion com TTL
+    [Fact]
+    public void Test06_ShadowDepletionWithTtl()
+    {
+        long ms = 1_000_000L;
+        var book = new MarketBookL2(shadowTtlNs: 750L * ms);
+        long t0 = 1_000L * ms;
+
+        book.ApplyL2Event(0, Side.Bid, 100, 10, 1, t0);
+        book.ApplyL2Event(1, Side.Ask, 101, 5, 1, t0);
+        book.ApplyL2Event(2, Side.Ask, 102, 10, 1, t0);
+
+        // First Market BUY consumes 5 at price 101
+        var fills1 = book.ConsumeTakerLiquidity(Side.Bid, 5, null, t0);
+        Assert.Single(fills1);
+        Assert.Equal((101L, 5L), fills1[0]);
+
+        // DELTA_UPDATE +0.1 (5 -> 6) at t0 + 100ms does NOT reset shadow_consumed (5) -> effective = 1
+        book.ApplyL2Event(3, Side.Ask, 101, 6, 2, t0 + 100L * ms);
+        Assert.Equal(1L, book.GetEffectiveQty(Side.Ask, 101, t0 + 100L * ms));
+
+        // Second Market BUY of 5 at t0 + 100ms takes 1 at 101 and sweeps 4 at 102
+        var fills2 = book.ConsumeTakerLiquidity(Side.Bid, 5, null, t0 + 100L * ms);
+        Assert.Equal(2, fills2.Count);
+        Assert.Equal((101L, 1L), fills2[0]);
+        Assert.Equal((102L, 4L), fills2[1]);
+
+        // After shadow_ttl_ms (750ms after last consumption at t0+100ms = t0+850ms), liquidity is restored
+        Assert.Equal(6L, book.GetEffectiveQty(Side.Ask, 101, t0 + 900L * ms));
+    }
+
+    // 7. Queue Position + Cancelamentos + Price-Through
+    [Fact]
+    public void Test07_QueuePosition_StaleTradeIgnored_CancelAndPriceThrough()
+    {
+        var botBook = new BotBook(QueueCancelPolicy.Conservative);
+        botBook.AddPassiveOrder(10, Side.Bid, 100, 5, qtyAheadRaw: 10, 0, 0, ExitReason.Entry);
+
+        // Stale trade (tsExchange <= lastDeltaTs) MUST be ignored
+        var staleFills = botBook.OnMarketTrade(100, 20, tradeTsExchangeNs: 500, lastBidDeltaTsNs: 500, lastAskDeltaTsNs: 500);
+        Assert.Empty(staleFills);
+
+        // Valid trade of 6 -> qty_ahead goes 10 -> 4, 0 fill
+        var f1 = botBook.OnMarketTrade(100, 6, tradeTsExchangeNs: 600, lastBidDeltaTsNs: 500, lastAskDeltaTsNs: 500);
+        Assert.Empty(f1);
+        Assert.True(botBook.TryGetOrder(10, out var nodeAfterTrade));
+        Assert.Equal(4L, nodeAfterTrade.QtyAheadRaw);
+
+        // L2 cancel reduces market qty from 4 to 1 -> conservative policy caps qty_ahead to 1
+        botBook.OnMarketDeltaUpdate(Side.Bid, 100, oldMarketQty: 4, newMarketQty: 1);
+        Assert.True(botBook.TryGetOrder(10, out var nodeAfterCancel));
+        Assert.Equal(1L, nodeAfterCancel.QtyAheadRaw);
+
+        // Trade of 3 -> 1 ahead + 2 fills on bot order (remaining = 3)
+        var f2 = botBook.OnMarketTrade(100, 3, tradeTsExchangeNs: 700, lastBidDeltaTsNs: 650, lastAskDeltaTsNs: 650);
+        Assert.Single(f2);
+        Assert.Equal(2L, f2[0].FillQtyRaw);
+        Assert.False(f2[0].FullyFilled);
+
+        // Price-Through: bestAsk drops to 99 (< bot bid 100) -> fills remaining 3 units 100%
+        var f3 = botBook.ProcessPriceThrough(bestBidPrice: 98, bestAskPrice: 99, tsExecutionNs: 800);
+        Assert.Single(f3);
+        Assert.Equal(3L, f3[0].FillQtyRaw);
+        Assert.True(f3[0].FullyFilled);
+        Assert.Equal(0, botBook.OpenOrderCount);
+    }
+
+    // 8. Throttle, Gap DEGRADED, Leilao IN_AUCTION, Triple Barrier & Kill Switch Drawdown
+    [Fact]
+    public void Test08_Throttle_GapDegraded_AuctionReject_AndKillSwitch()
+    {
+        var (inst, sim, hol) = LoadConfigs();
+        var btc = inst["BTCUSDT_PERP"];
+        var win = inst["WIN_FUT"];
+
+        // 8a. Throttle: 100 deltas in 100ms with min_sample_interval_ms = 250 -> exactly 1 sample
+        long ms = 1_000_000L;
+        long baseTs = 1_700_000_000_000_000_000L;
+        var throttleEvents = new List<MarketEvent>
+        {
+            new(baseTs, baseTs, MarketEventKind.Snapshot, 1, 0, Side.Bid, 2, 100_000 * btc.PriceScale, 10 * btc.QtyScale),
+            new(baseTs, baseTs, MarketEventKind.Snapshot, 1, 2, Side.Ask, 2, 100_001 * btc.PriceScale, 10 * btc.QtyScale)
+        };
+        for (int i = 1; i <= 100; i++)
+        {
+            long t = baseTs + i * ms; // 1ms apart -> 100ms total
+            throttleEvents.Add(new MarketEvent(t, t, MarketEventKind.DeltaUpdate, (ulong)(1 + i), 3, Side.Bid, 2, 100_000 * btc.PriceScale, (10 + i) * btc.QtyScale));
+        }
+        var runner = new ReplayRunner(btc, sim, hol);
+        var sampled = runner.ExportFeatures(throttleEvents);
+        Assert.Single(sampled);
+
+        // 8b. Sequence gap -> DEGRADED -> rejects order until new SNAPSHOT
+        var book = new MarketBookL2(sim.ShadowTtlNs);
+        book.ApplyL2Event(0, Side.Bid, 100_000 * btc.PriceScale, 10 * btc.QtyScale, 1, baseTs);
+        book.ApplyL2Event(2, Side.Ask, 100_001 * btc.PriceScale, 10 * btc.QtyScale, 1, baseTs);
+        Assert.Equal(BookHealth.Healthy, book.Health);
+
+        // Gap: seq 1 -> 5
+        book.ApplyL2Event(3, Side.Bid, 100_000 * btc.PriceScale, 11 * btc.QtyScale, 5, baseTs + ms);
+        Assert.Equal(BookHealth.Degraded, book.Health);
+
+        var accBtc = new AccountingEngine(btc, sim, "gap_test");
+        var riskBtc = new RiskManager(btc, sim, hol);
+        var dummyCmd = new OrderCommand(CommandKind.NewOrder, 1, Side.Bid, OrderType.Market, 0, btc.OrderQtyRaw, baseTs, baseTs, ExitReason.Entry);
+        Assert.Equal(RejectReason.BookDegraded, riskBtc.ValidateNewOrder(dummyCmd, book, new BotBook(), accBtc, baseTs + ms));
+
+        // 8c. WIN_FUT auction at 17:52 America/Sao_Paulo -> IN_AUCTION; EOD flatten at 17:41 -> true
+        long auctionTs = InstrumentConfig.LocalToUnixNanos(win.TimeZone, 2026, 12, 23, 17, 52, 0);
+        Assert.Equal(MarketSessionState.InAuction, win.GetSessionState(auctionTs, hol));
+        long eodTs = InstrumentConfig.LocalToUnixNanos(win.TimeZone, 2026, 12, 23, 17, 41, 0);
+        Assert.True(win.ShouldFlattenEod(eodTs, hol));
+
+        // 8d. Kill Switch + Mark-to-Market Max Drawdown (-4% intermediate drop then recovery)
+        var accDd = new AccountingEngine(btc, sim, "dd_test");
+        var riskDd = new RiskManager(btc, sim, hol);
+        // Open 0.05 BTC long at $100,000 (notional $5,000, equity $10,000)
+        // Drop to $92,000 -> unrealized PnL = -$400 (-4.00% = 400 bps > 300 bps kill switch!)
+        accDd.ApplyFill(1, Side.Bid, OrderType.Market, false, 100_000 * btc.PriceScale, 5_000_000, 100_000 * btc.PriceScale, baseTs, baseTs, baseTs, baseTs, ExitReason.Entry);
+        accDd.RecordMarkToMarket(baseTs + 1000 * ms, 92_000 * btc.PriceScale);
+        Assert.True(riskDd.CheckKillSwitch(accDd, 92_000 * btc.PriceScale));
+        // Recover back to $100,000
+        accDd.RecordMarkToMarket(baseTs + 2000 * ms, 100_000 * btc.PriceScale);
+        Assert.True(accDd.MaxDrawdownBps >= 400, $"Expected MaxDrawdownBps >= 400, got {accDd.MaxDrawdownBps}");
+    }
+
+    private static List<MarketEvent> BuildSyntheticBtcStream(InstrumentConfig btc, long startNs, int steps)
+    {
+        var list = new List<MarketEvent>();
+        long basePrice = 100_000L * btc.PriceScale;
+        long tick = btc.TickSizeRaw;
+        long qty = 10L * btc.QtyScale;
+
+        // Initial snapshot
+        list.Add(new MarketEvent(startNs, startNs, MarketEventKind.Snapshot, 1, 0, Side.Bid, 2, basePrice, qty));
+        list.Add(new MarketEvent(startNs, startNs, MarketEventKind.Snapshot, 1, 1, Side.Bid, 2, basePrice - tick, qty));
+        list.Add(new MarketEvent(startNs, startNs, MarketEventKind.Snapshot, 1, 1, Side.Ask, 2, basePrice + tick, qty));
+        list.Add(new MarketEvent(startNs, startNs, MarketEventKind.Snapshot, 1, 2, Side.Ask, 2, basePrice + 2 * tick, qty));
+
+        ulong seq = 2;
+        for (int i = 1; i <= steps; i++)
+        {
+            long t = startNs + i * 300_000_000L; // 300ms apart (> 250ms throttle)
+            long bidQty = (i % 2 == 0) ? 15 * btc.QtyScale : 5 * btc.QtyScale;
+            list.Add(new MarketEvent(t, t, MarketEventKind.DeltaUpdate, seq++, 3, Side.Bid, 2, basePrice, bidQty));
+            list.Add(new MarketEvent(t + 10_000_000L, t + 10_000_000L, MarketEventKind.Trade, (ulong)i, 255, Side.Bid, 0, basePrice + tick, 1 * btc.QtyScale));
+        }
+
+        return list;
+    }
+}

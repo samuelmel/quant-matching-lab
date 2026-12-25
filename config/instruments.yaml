@@ -1,0 +1,88 @@
+instruments:
+  BTCUSDT_PERP:
+    asset_class: crypto_perp        # Permite long e short nativamente
+    allow_short: true
+    book_capability: L2_FULL
+    price_scale: 100000000          # 10^8
+    qty_scale: 100000000            # 10^8
+    quote_scale: 100000000          # 10^8 (USDT)
+    tick_size_raw: 1000000          # 0.01 USDT
+    lot_step_raw: 1000              # 0.00001 BTC
+    order_qty_raw: 1000000          # 0.01 BTC por entrada
+    max_position_raw: 5000000       # 0.05 BTC maximo
+    fee_model: percentage_ppm
+    maker_fee_ppm: 200              # 0.02%
+    taker_fee_ppm: 500              # 0.05%
+    timezone: "UTC"
+    sessions: "24/7"
+    flatten_before_close_min: 0
+    feed_latency_ms: 25
+    order_latency_ms: 25
+    jitter_ms: 8
+
+  BTCUSDT_SPOT:
+    asset_class: spot               # Spot puro (sem short a descoberto)
+    allow_short: false
+    book_capability: L2_FULL
+    price_scale: 100000000          # 10^8
+    qty_scale: 100000000            # 10^8
+    quote_scale: 100000000          # 10^8 (USDT)
+    tick_size_raw: 10000000         # 0.10 USDT (OKX BTC-USDT)
+    lot_step_raw: 1000              # 0.00001 BTC
+    order_qty_raw: 1000000          # 0.01 BTC por entrada
+    max_position_raw: 5000000       # 0.05 BTC maximo
+    fee_model: percentage_ppm
+    maker_fee_ppm: 800              # 0.08% (OKX Spot Tier 1)
+    taker_fee_ppm: 1000             # 0.10% (OKX Spot Tier 1)
+    timezone: "UTC"
+    sessions: "24/7"
+    flatten_before_close_min: 0
+    feed_latency_ms: 25
+    order_latency_ms: 25
+    jitter_ms: 8
+
+  WIN_FUT:
+    asset_class: futures
+    allow_short: true
+    book_capability: L2_FULL
+    price_scale: 100                # 2 casas decimais
+    qty_scale: 1                    # Contratos inteiros
+    quote_scale: 10000              # 10^4 (BRL)
+    tick_size_raw: 500              # 5 pontos
+    lot_step_raw: 1
+    order_qty_raw: 1                # 1 contrato por entrada
+    max_position_raw: 5             # 5 contratos maximo
+    point_value_quote_raw: 2000     # R$ 0.20 * 10^4
+    margin_per_contract_quote_raw: 1500000 # R$ 150.00 * 10^4
+    fee_model: fixed_per_contract
+    maker_fee_quote_raw: 2500       # R$ 0.25 * 10^4
+    taker_fee_quote_raw: 2500
+    timezone: "America/Sao_Paulo"
+    calendar: "B3"
+    sessions_local: ["09:00-17:55"]
+    auction_windows_local: ["09:00-09:05", "17:50-17:55"]
+    flatten_before_close_min: 10    # Zera posicao as 17:40 (antes do leilao)
+    feed_latency_ms: 8
+    order_latency_ms: 10
+    jitter_ms: 2
+
+  EURUSD:
+    asset_class: forex
+    allow_short: true
+    book_capability: L1_ONLY
+    price_scale: 100000             # 5 casas (pipetes)
+    qty_scale: 100                  # 100 = 1 micro-lote (1.000 unidades base)
+    quote_scale: 10000              # 10^4 (USD)
+    contract_size_units: 100000     # 1 lote padrao = 100.000 unidades
+    tick_size_raw: 1
+    lot_step_raw: 1
+    order_qty_raw: 100              # 1 micro-lote
+    max_position_raw: 500           # 5 micro-lotes
+    fee_model: fixed_per_standard_lot
+    commission_per_standard_lot_quote_raw: 35000 # $3.50 * 10^4
+    timezone: "America/New_York"
+    sessions_local: ["Sun 17:00 - Fri 17:00"]
+    flatten_before_close_min: 15    # Evita gap de fim de semana na sexta
+    feed_latency_ms: 15
+    order_latency_ms: 20
+    jitter_ms: 5

@@ -1,0 +1,12 @@
+FROM python:3.12-slim-bookworm
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+RUN uv venv /app/.venv && \
+    uv pip install --python /app/.venv/bin/python --no-cache \
+      polars pyarrow pyyaml websockets aiohttp
+
+ENV PATH="/app/.venv/bin:$PATH"
+COPY . /app/connectors/
+
+ENTRYPOINT ["python", "/app/connectors/binance_perp_l2.py"]

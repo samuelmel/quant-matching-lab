@@ -1,0 +1,18 @@
+version: "3.9"
+
+services:
+  engine:
+    volumes:
+      - ./config:/app/config:ro,Z
+      - ./data:/app/data:Z
+      - ./run:/app/run:Z
+
+  connectors:
+    volumes:
+      - ./config:/app/config:ro,Z
+      - ./data:/app/data:Z
+
+  ml_pipeline:
+    volumes:
+      - ./config:/app/config:ro,Z
+      - ./data:/app/data:Z
