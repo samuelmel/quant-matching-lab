@@ -37,6 +37,8 @@ public sealed class StrategyEngine
 
     // Active TP/Timeout resting exit order
     private ulong? _activeTpOrderId;
+    private ulong? _verticalTimeoutMakerId;
+    private long _verticalTimeoutMakerSinceNs;
     private double _lastEntryVol30s;
     private long _cooldownUntilNs;
     private int _consecutiveStops;
@@ -72,18 +74,21 @@ public sealed class StrategyEngine
                 _inFlightExits.Remove(ev.OrderId);
                 if (_activeMakerEntryId == ev.OrderId) _activeMakerEntryId = null;
                 if (_activeTpOrderId == ev.OrderId) _activeTpOrderId = null;
+                if (_verticalTimeoutMakerId == ev.OrderId) { _verticalTimeoutMakerId = null; _verticalTimeoutMakerSinceNs = 0; }
                 break;
 
             case ReturnEventKind.CancelAck:
                 _inFlightCancels.Remove(ev.OrderId);
                 if (_activeMakerEntryId == ev.OrderId) _activeMakerEntryId = null;
                 if (_activeTpOrderId == ev.OrderId) _activeTpOrderId = null;
+                if (_verticalTimeoutMakerId == ev.OrderId) { _verticalTimeoutMakerId = null; _verticalTimeoutMakerSinceNs = 0; }
                 break;
 
             case ReturnEventKind.CancelReject:
                 _inFlightCancels.Remove(ev.OrderId);
                 if (_activeMakerEntryId == ev.OrderId) _activeMakerEntryId = null;
                 if (_activeTpOrderId == ev.OrderId) _activeTpOrderId = null;
+                if (_verticalTimeoutMakerId == ev.OrderId) { _verticalTimeoutMakerId = null; _verticalTimeoutMakerSinceNs = 0; }
                 break;
 
             case ReturnEventKind.Fill:
@@ -93,6 +98,7 @@ public sealed class StrategyEngine
                     _inFlightExits.Remove(ev.OrderId);
                     if (_activeMakerEntryId == ev.OrderId) _activeMakerEntryId = null;
                     if (_activeTpOrderId == ev.OrderId) _activeTpOrderId = null;
+                    if (_verticalTimeoutMakerId == ev.OrderId) { _verticalTimeoutMakerId = null; _verticalTimeoutMakerSinceNs = 0; }
                 }
 
                 long prevPos = VisiblePositionRaw;
@@ -138,6 +144,8 @@ public sealed class StrategyEngine
                     TakeProfitPriceRaw = 0;
                     StopLossPriceRaw = 0;
                     VerticalDeadlineNs = 0;
+                    _verticalTimeoutMakerId = null;
+                    _verticalTimeoutMakerSinceNs = 0;
                     if (_activeTpOrderId.HasValue && !_inFlightCancels.Contains(_activeTpOrderId.Value))
                     {
                         ulong tpId = _activeTpOrderId.Value;
@@ -189,13 +197,12 @@ public sealed class StrategyEngine
     }
 
     /// <summary>
-    /// Evaluates EOD flatten, Stop Loss, Take Profit, Vertical Timeout, Maker Cancel-Replace,
-    /// and new signal entries strictly on visible market state.
+    /// Evaluates EOD flatten, Stop Loss, Take Profit, Vertical Timeout (with Maker->Taker fallback),
+    /// Maker Cancel-Replace, and new signal entries strictly on visible market state.
     /// </summary>
     public void OnFeatureSample(in FeatureRow row, DelayQueues queues, bool killSwitchTriggered)
     {
         long ts = row.TsVisibleNs;
-        long markRaw = (row.BestBidRaw + row.BestAskRaw) / 2;
 
         // 1. EOD Flatten check
         if (_cfg.ShouldFlattenEod(ts, _holidays))
@@ -219,7 +226,7 @@ public sealed class StrategyEngine
             return;
         }
 
-        // 3. Manage open position (Triple Barrier: SL -> TP -> Vertical Timeout)
+        // 3. Manage open position (Triple Barrier: SL -> TP -> Vertical Timeout w/ Maker->Taker fallback)
         if (VisiblePositionRaw != 0)
         {
             if (_inFlightExits.Count > 0) return;
@@ -235,6 +242,25 @@ public sealed class StrategyEngine
                 SendFlattenOrder(ts, queues, ExitReason.StopLoss);
                 return;
             }
+
+            // Check if a passive Maker Vertical Timeout exit has waited too long -> fallback to Taker Market!
+            if (_verticalTimeoutMakerId.HasValue)
+            {
+                if (ts - _verticalTimeoutMakerSinceNs >= _sim.Execution.VerticalMakerFallbackNs)
+                {
+                    ulong pendingMakerId = _verticalTimeoutMakerId.Value;
+                    _verticalTimeoutMakerId = null;
+                    _verticalTimeoutMakerSinceNs = 0;
+                    if (!_inFlightCancels.Contains(pendingMakerId))
+                    {
+                        _inFlightCancels.Add(pendingMakerId);
+                        queues.ScheduleOrder(CommandKind.CancelOrder, pendingMakerId, Side.Bid, OrderType.Limit, 0, 0, ts, ExitReason.VerticalTimeout);
+                    }
+                    SendFlattenOrder(ts, queues, ExitReason.VerticalTimeout);
+                }
+                return;
+            }
+
             if (hitTp && !_activeTpOrderId.HasValue)
             {
                 SendFlattenOrder(ts, queues, ExitReason.TakeProfit);
@@ -249,6 +275,8 @@ public sealed class StrategyEngine
                     long exitPrice = exitSide == Side.Ask ? row.BestAskRaw : row.BestBidRaw;
                     ulong exitId = AllocateOrderId();
                     _activeTpOrderId = exitId;
+                    _verticalTimeoutMakerId = exitId;
+                    _verticalTimeoutMakerSinceNs = ts;
                     _inFlightExits.Add(exitId);
                     queues.ScheduleOrder(
                         CommandKind.NewOrder,

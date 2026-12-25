@@ -20,6 +20,27 @@ instruments:
     order_latency_ms: 25
     jitter_ms: 8
 
+  ETHUSDT_PERP:
+    asset_class: crypto_perp        # OKX ETH-USDT-SWAP (par menos eficiente que BTC, maior sinal de OFI/CVD)
+    allow_short: true
+    book_capability: L2_FULL
+    price_scale: 100000000          # 10^8
+    qty_scale: 100000000            # 10^8
+    quote_scale: 100000000          # 10^8 (USDT)
+    tick_size_raw: 1000000          # 0.01 USDT
+    lot_step_raw: 10000             # 0.0001 ETH
+    order_qty_raw: 10000000         # 0.10 ETH por entrada
+    max_position_raw: 50000000      # 0.50 ETH maximo
+    fee_model: percentage_ppm
+    maker_fee_ppm: 200              # 0.02%
+    taker_fee_ppm: 500              # 0.05%
+    timezone: "UTC"
+    sessions: "24/7"
+    flatten_before_close_min: 0
+    feed_latency_ms: 25
+    order_latency_ms: 25
+    jitter_ms: 8
+
   BTCUSDT_SPOT:
     asset_class: spot               # Spot puro (sem short a descoberto)
     allow_short: false

@@ -6,7 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path
 
 from report import generate_report
@@ -143,10 +143,13 @@ def evaluate_model_oos(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Multi-day Walk-Forward & Champion vs Challenger Loop")
-    parser.add_argument("--symbol", default="BTCUSDT_PERP")
-    parser.add_argument("--train-dates", required=True, help="Comma-separated train dates (e.g. 2026-12-19,2026-12-20,2026-12-21)")
-    parser.add_argument("--eval-dates", required=True, help="Comma-separated out-of-sample eval dates (e.g. 2026-12-22,2026-12-23)")
+    parser = argparse.ArgumentParser(description="Multi-day Walk-Forward (5d to 90d) & Champion vs Challenger Loop")
+    parser.add_argument("--symbol", default="ETHUSDT_PERP")
+    parser.add_argument("--train-dates", default=None, help="Comma-separated train dates")
+    parser.add_argument("--eval-dates", default=None, help="Comma-separated out-of-sample eval dates")
+    parser.add_argument("--train-days", type=int, default=None, help="Number of training days (e.g. 21 or 60)")
+    parser.add_argument("--eval-days", type=int, default=None, help="Number of OOS eval days (e.g. 9 or 30)")
+    parser.add_argument("--end-date", default="2026-12-23", help="End date YYYY-MM-DD when using --train-days/--eval-days")
     parser.add_argument("--k1-tp", type=float, default=2.0)
     parser.add_argument("--k2-sl", type=float, default=1.0)
     parser.add_argument("--max-hold-s", type=int, default=300)
@@ -159,8 +162,18 @@ def main() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     config_dir = (repo_root / args.config_dir).resolve()
     data_dir = (repo_root / args.data_dir).resolve()
-    train_dates = [d.strip() for d in args.train_dates.split(",") if d.strip()]
-    eval_dates = [d.strip() for d in args.eval_dates.split(",") if d.strip()]
+
+    if args.train_days and args.eval_days:
+        end_d = date_cls.fromisoformat(args.end_date)
+        total = args.train_days + args.eval_days
+        all_dates = [(end_d - timedelta(days=offset)).isoformat() for offset in range(total - 1, -1, -1)]
+        train_dates = all_dates[: args.train_days]
+        eval_dates = all_dates[args.train_days :]
+    elif args.train_dates and args.eval_dates:
+        train_dates = [d.strip() for d in args.train_dates.split(",") if d.strip()]
+        eval_dates = [d.strip() for d in args.eval_dates.split(",") if d.strip()]
+    else:
+        raise ValueError("Provide either (--train-dates and --eval-dates) or (--train-days and --eval-days)")
 
     # Build Release engine once for fast multi-day evaluation
     run_cmd(["dotnet", "build", str(repo_root / "services" / "engine" / "src" / "QuantEngine.csproj"), "-c", "Release"], cwd=repo_root)

@@ -7,7 +7,8 @@ public enum MarketEventKind : byte
 {
     Snapshot = 0,     // priority 0
     Trade = 1,        // priority 1
-    DeltaUpdate = 2   // priority 2
+    DeltaUpdate = 2,  // priority 2
+    Derivatives = 3   // priority 3 (funding rate + open interest delta)
 }
 
 public readonly record struct MarketEvent(
@@ -16,13 +17,15 @@ public readonly record struct MarketEvent(
     MarketEventKind Priority,
     ulong SequenceId,
     byte L2EventType,     // 0=SNAP_START, 1=SNAP_LVL, 2=SNAP_END, 3=DELTA
-    Side Side,            // for L2: BID/ASK; for Trade: aggressor_side (0=BUY,1=SELL,2=UNKNOWN)
+    Side Side,            // for L2: BID/ASK; for Trade: aggressor_side
     byte AggressorSideRaw,
     long PriceRaw,
-    long QtyRaw);
+    long QtyRaw,
+    float FundingRateBps = 0f,
+    float OiDeltaPct = 0f);
 
 /// <summary>
-/// Reads raw l2_book and trades Parquet files in streaming row-groups and yields
+/// Reads raw l2_book, trades, and optional derivatives Parquet files and yields
 /// a deterministically merged event stream ordered strictly by:
 /// (TsExchangeNs, EventPriority, SequenceId).
 /// </summary>
@@ -30,29 +33,20 @@ public static class StreamMerger
 {
     public static async Task<List<MarketEvent>> LoadAndMergeAsync(
         string l2DirOrFile,
-        string tradesDirOrFile)
+        string tradesDirOrFile,
+        string? derivativesDirOrFile = null)
     {
         var l2Events = await ReadL2EventsAsync(l2DirOrFile);
         var tradeEvents = await ReadTradeEventsAsync(tradesDirOrFile);
+        var derivEvents = !string.IsNullOrEmpty(derivativesDirOrFile)
+            ? await ReadDerivativesEventsAsync(derivativesDirOrFile)
+            : new List<MarketEvent>();
 
-        var merged = new List<MarketEvent>(l2Events.Count + tradeEvents.Count);
-        int i = 0, j = 0;
-
-        // Ensure individual streams are stably ordered before k-way merge
-        l2Events.Sort(CompareMarketEvents);
-        tradeEvents.Sort(CompareMarketEvents);
-
-        while (i < l2Events.Count && j < tradeEvents.Count)
-        {
-            if (CompareMarketEvents(l2Events[i], tradeEvents[j]) <= 0)
-                merged.Add(l2Events[i++]);
-            else
-                merged.Add(tradeEvents[j++]);
-        }
-
-        while (i < l2Events.Count) merged.Add(l2Events[i++]);
-        while (j < tradeEvents.Count) merged.Add(tradeEvents[j++]);
-
+        var merged = new List<MarketEvent>(l2Events.Count + tradeEvents.Count + derivEvents.Count);
+        merged.AddRange(l2Events);
+        merged.AddRange(tradeEvents);
+        merged.AddRange(derivEvents);
+        merged.Sort(CompareMarketEvents);
         return merged;
     }
 
@@ -168,6 +162,47 @@ public static class StreamMerger
         return events;
     }
 
+    public static async Task<List<MarketEvent>> ReadDerivativesEventsAsync(string path)
+    {
+        var events = new List<MarketEvent>();
+        ulong seq = 0;
+        foreach (var file in ResolveParquetFiles(path))
+        {
+            using Stream fs = File.OpenRead(file);
+            using var reader = await ParquetReader.CreateAsync(fs);
+            var schema = reader.Schema;
+
+            var fTsEx = schema.FindDataField("ts_exchange_ns");
+            var fFunding = schema.FindDataField("funding_rate_bps");
+            var fOiDelta = schema.FindDataField("oi_delta_pct");
+
+            for (int rg = 0; rg < reader.RowGroupCount; rg++)
+            {
+                using var rgr = reader.OpenRowGroupReader(rg);
+                var tsEx = AsLongArray((await rgr.ReadColumnAsync(fTsEx)).Data);
+                var funding = AsFloatArray((await rgr.ReadColumnAsync(fFunding)).Data);
+                var oiDelta = AsFloatArray((await rgr.ReadColumnAsync(fOiDelta)).Data);
+
+                for (int r = 0; r < tsEx.Length; r++)
+                {
+                    events.Add(new MarketEvent(
+                        tsEx[r],
+                        tsEx[r],
+                        MarketEventKind.Derivatives,
+                        ++seq,
+                        254,
+                        Side.Bid,
+                        2,
+                        0,
+                        0,
+                        funding[r],
+                        oiDelta[r]));
+                }
+            }
+        }
+        return events;
+    }
+
     private static long[] AsLongArray(Array data) => data switch
     {
         long[] arr => arr,
@@ -189,5 +224,14 @@ public static class StreamMerger
         byte[] arr => arr,
         byte?[] narr => Array.ConvertAll(narr, v => v ?? (byte)0),
         _ => throw new InvalidCastException($"Unexpected array type for UInt8 column: {data.GetType()}")
+    };
+
+    private static float[] AsFloatArray(Array data) => data switch
+    {
+        float[] arr => arr,
+        float?[] narr => Array.ConvertAll(narr, v => v ?? 0f),
+        double[] darr => Array.ConvertAll(darr, v => (float)v),
+        double?[] ndarr => Array.ConvertAll(ndarr, v => (float)(v ?? 0.0)),
+        _ => throw new InvalidCastException($"Unexpected array type for Float32 column: {data.GetType()}")
     };
 }

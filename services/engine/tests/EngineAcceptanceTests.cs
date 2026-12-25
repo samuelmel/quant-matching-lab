@@ -362,6 +362,68 @@ public class EngineAcceptanceTests
         Assert.True(accDd.MaxDrawdownBps >= 400, $"Expected MaxDrawdownBps >= 400, got {accDd.MaxDrawdownBps}");
     }
 
+    // 9. VERTICAL_TIMEOUT Maker->Taker Fallback + CVD / VolCompression / Funding / OI Features
+    [Fact]
+    public void Test09_VerticalTimeoutMakerFallbackAndDerivativesFeatures()
+    {
+        var (inst, sim, hol) = LoadConfigs();
+        var eth = inst["ETHUSDT_PERP"];
+        long ms = 1_000_000L;
+        long sec = 1_000L * ms;
+
+        // 9a. Verify CVD 300s, VolCompression, FundingRateBps, OiDeltaPct
+        var book = new MarketBookL2(sim.ShadowTtlNs);
+        var extractor = new FeatureExtractor(eth, sim);
+        long t0 = 1_700_000_000L * sec;
+        book.ApplyL2Event(0, Side.Bid, 3000 * eth.PriceScale, 10 * eth.QtyScale, 1, t0);
+        book.ApplyL2Event(2, Side.Ask, 3001 * eth.PriceScale, 10 * eth.QtyScale, 1, t0);
+
+        extractor.OnDerivativesUpdate(fundingRateBps: 1.25f, oiDeltaPct: 2.5f);
+        extractor.OnTrade(t0 + 100 * ms, 3 * eth.QtyScale, 0); // +3 ETH buy aggressor
+        extractor.OnTrade(t0 + 200 * ms, 1 * eth.QtyScale, 1); // -1 ETH sell aggressor
+
+        var row = extractor.TrySample(book, true, t0 + 300 * ms, t0 + 275 * ms);
+        Assert.True(row.HasValue);
+        Assert.Equal(2.0f, row.Value.Cvd300s!.Value, 2);
+        Assert.Equal(1.25f, row.Value.FundingRateBps, 2);
+        Assert.Equal(2.5f, row.Value.OiDeltaPct, 2);
+        Assert.True(row.Value.VolCompression > 0f);
+
+        // 9b. Verify VERTICAL_TIMEOUT places Maker Limit first, then falls back to Cancel + Taker Market after vertical_maker_fallback_ms
+        var mockModel = new MockInferenceModel(_ => new ModelPrediction(0.0, 1.0, 0.0), k1: 2.0, k2: 1.0, maxHoldS: 5);
+        var strat = new StrategyEngine(eth, sim, hol, mockModel);
+        var queues = new DelayQueues(42, eth.FeedLatencyNs, eth.OrderLatencyNs, 0);
+
+        // Simulate filled long entry at t = 10s (vertical deadline = 15s)
+        var entryFill = new ReturnEvent(ReturnEventKind.Fill, 999, Side.Bid, 3000 * eth.PriceScale, eth.OrderQtyRaw, true, true, 10 * sec, 10 * sec, ExitReason.Entry, RejectReason.None);
+        strat.OnReturnEvent(in entryFill, queues);
+        Assert.True(queues.TryDequeueOrderDue(long.MaxValue, out var tpCmd));
+        var tpAck = new ReturnEvent(ReturnEventKind.OrderAck, tpCmd.OrderId, Side.Ask, 0, 0, true, false, 10 * sec, 10 * sec, ExitReason.TakeProfit, RejectReason.None);
+        strat.OnReturnEvent(in tpAck, queues);
+
+        // At t = 16s (> 15s deadline): Strategy should cancel TP and send Maker Limit exit (orderId=3)
+        var sample16 = new FeatureRow(16 * sec, eth.Symbol, 2, 3000 * eth.PriceScale, 3001 * eth.PriceScale, 3000.5, 3000.5, 0.3f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0.001f, 1.0f, 0f, 0f);
+        strat.OnFeatureSample(in sample16, queues, false);
+
+        var cmds16 = new List<OrderCommand>();
+        while (queues.TryDequeueOrderDue(long.MaxValue, out var c)) cmds16.Add(c);
+        Assert.Contains(cmds16, c => c.Kind == CommandKind.NewOrder && c.OrderType == OrderType.Limit && c.Reason == ExitReason.VerticalTimeout);
+        ulong makerTimeoutId = cmds16.First(c => c.Kind == CommandKind.NewOrder && c.OrderType == OrderType.Limit).OrderId;
+
+        // Ack the passive timeout exit so it is resting (not in-flight)
+        var mAck = new ReturnEvent(ReturnEventKind.OrderAck, makerTimeoutId, Side.Ask, 0, 0, true, false, 16 * sec, 16 * sec, ExitReason.VerticalTimeout, RejectReason.None);
+        strat.OnReturnEvent(in mAck, queues);
+
+        // At t = 27s (11s later > 10s fallback window): Strategy MUST cancel makerTimeoutId and send Taker Market fallback!
+        var sample27 = sample16 with { TsVisibleNs = 27 * sec };
+        strat.OnFeatureSample(in sample27, queues, false);
+
+        var cmds27 = new List<OrderCommand>();
+        while (queues.TryDequeueOrderDue(long.MaxValue, out var c)) cmds27.Add(c);
+        Assert.Contains(cmds27, c => c.Kind == CommandKind.CancelOrder && c.OrderId == makerTimeoutId);
+        Assert.Contains(cmds27, c => c.Kind == CommandKind.NewOrder && c.OrderType == OrderType.Market && c.Reason == ExitReason.VerticalTimeout);
+    }
+
     private static List<MarketEvent> BuildSyntheticBtcStream(InstrumentConfig btc, long startNs, int steps)
     {
         var list = new List<MarketEvent>();

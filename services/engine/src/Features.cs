@@ -16,14 +16,20 @@ public readonly record struct FeatureRow(
     float? TradeImb5s,
     float? TradeImb15s,
     float? TradeImb60s,
-    float RealizedVol30s);
+    float? Cvd300s,
+    float RealizedVol30s,
+    float VolCompression,
+    float FundingRateBps,
+    float OiDeltaPct);
 
 internal readonly record struct TradeWindowItem(long TsNs, long SignedQty);
 internal readonly record struct MidReturnItem(long TsNs, double RetSq);
 
 /// <summary>
-/// Single source of truth for microstructure feature extraction (L1/L2) and inference throttling.
-/// Used identically by both `export-features` and `replay` to guarantee zero train-serving skew.
+/// Single source of truth for microstructure + derivatives feature extraction (L1/L2)
+/// and inference throttling. Used identically by `export-features`, `replay`, and `paper-live`.
+/// Includes: OBI (L1/L5/L10), OFI, Micro-Price, Spread, Trade Imbalance (5s/15s/60s),
+/// CVD (300s), Volatility Compression (vol_30s / vol_300s), Funding Rate (bps), and OI Delta (%).
 /// </summary>
 public sealed class FeatureExtractor
 {
@@ -41,18 +47,32 @@ public sealed class FeatureExtractor
     private readonly Queue<TradeWindowItem> _trades5s = new();
     private readonly Queue<TradeWindowItem> _trades15s = new();
     private readonly Queue<TradeWindowItem> _trades60s = new();
+    private readonly Queue<TradeWindowItem> _trades300s = new();
     private long _sumTrade5s;
     private long _sumTrade15s;
     private long _sumTrade60s;
+    private long _sumTrade300s;
     private bool _sawKnownAggressor;
 
     private readonly Queue<MidReturnItem> _vol30s = new();
+    private readonly Queue<MidReturnItem> _vol300s = new();
     private double _sumRetSq30s;
+    private double _sumRetSq300s;
+
+    // Latest derivatives state (Funding Rate in bps, Open Interest % delta)
+    private float _fundingRateBps;
+    private float _oiDeltaPct;
 
     public FeatureExtractor(InstrumentConfig cfg, SimulationConfig sim)
     {
         _cfg = cfg;
         _minSampleIntervalNs = sim.Sampling.MinSampleIntervalNs;
+    }
+
+    public void OnDerivativesUpdate(float fundingRateBps, float oiDeltaPct)
+    {
+        _fundingRateBps = fundingRateBps;
+        _oiDeltaPct = oiDeltaPct;
     }
 
     public void OnTrade(long tsVisibleNs, long qtyRaw, byte aggressorSideRaw)
@@ -69,6 +89,9 @@ public sealed class FeatureExtractor
 
         _trades60s.Enqueue(new TradeWindowItem(tsVisibleNs, signed));
         _sumTrade60s += signed;
+
+        _trades300s.Enqueue(new TradeWindowItem(tsVisibleNs, signed));
+        _sumTrade300s += signed;
     }
 
     private void PruneWindows(long nowNs)
@@ -85,10 +108,18 @@ public sealed class FeatureExtractor
         while (_trades60s.Count > 0 && _trades60s.Peek().TsNs < cut60)
             _sumTrade60s -= _trades60s.Dequeue().SignedQty;
 
-        long cut30 = nowNs - 30_000_000_000L;
-        while (_vol30s.Count > 0 && _vol30s.Peek().TsNs < cut30)
+        long cut300 = nowNs - 300_000_000_000L;
+        while (_trades300s.Count > 0 && _trades300s.Peek().TsNs < cut300)
+            _sumTrade300s -= _trades300s.Dequeue().SignedQty;
+
+        long cutVol30 = nowNs - 30_000_000_000L;
+        while (_vol30s.Count > 0 && _vol30s.Peek().TsNs < cutVol30)
             _sumRetSq30s -= _vol30s.Dequeue().RetSq;
         if (_sumRetSq30s < 0) _sumRetSq30s = 0;
+
+        while (_vol300s.Count > 0 && _vol300s.Peek().TsNs < cut300)
+            _sumRetSq300s -= _vol300s.Dequeue().RetSq;
+        if (_sumRetSq300s < 0) _sumRetSq300s = 0;
     }
 
     /// <summary>
@@ -134,7 +165,6 @@ public sealed class FeatureExtractor
             obi10 = d10 > 0 ? (float)(((double)b10 - a10) / d10) : 0f;
         }
 
-        // Order Flow Imbalance (OFI L1)
         float ofi1 = 0f;
         if (_hasPrevBbo)
         {
@@ -148,6 +178,8 @@ public sealed class FeatureExtractor
                 double retSq = ret * ret;
                 _vol30s.Enqueue(new MidReturnItem(tsVisibleNs, retSq));
                 _sumRetSq30s += retSq;
+                _vol300s.Enqueue(new MidReturnItem(tsVisibleNs, retSq));
+                _sumRetSq300s += retSq;
             }
         }
 
@@ -162,7 +194,12 @@ public sealed class FeatureExtractor
         float? ti5 = _sawKnownAggressor ? (float)((double)_sumTrade5s / _cfg.QtyScale) : null;
         float? ti15 = _sawKnownAggressor ? (float)((double)_sumTrade15s / _cfg.QtyScale) : null;
         float? ti60 = _sawKnownAggressor ? (float)((double)_sumTrade60s / _cfg.QtyScale) : null;
-        float vol30 = (float)Math.Sqrt(Math.Max(0.0, _sumRetSq30s));
+        float? cvd300 = _sawKnownAggressor ? (float)((double)_sumTrade300s / _cfg.QtyScale) : null;
+
+        double vol30 = Math.Sqrt(Math.Max(0.0, _sumRetSq30s));
+        // Normalize 300s baseline to 30s scale (/ sqrt(10)) so ratio < 1.0 = volatility compression
+        double vol300Norm = Math.Sqrt(Math.Max(0.0, _sumRetSq300s) / 10.0);
+        float volComp = vol300Norm > 1e-9 ? (float)(vol30 / vol300Norm) : 1.0f;
 
         return new FeatureRow(
             tsVisibleNs,
@@ -180,7 +217,11 @@ public sealed class FeatureExtractor
             ti5,
             ti15,
             ti60,
-            vol30);
+            cvd300,
+            (float)vol30,
+            volComp,
+            _fundingRateBps,
+            _oiDeltaPct);
     }
 
     public static float ExtractNamedFeature(in FeatureRow row, string name) => name switch
@@ -193,7 +234,11 @@ public sealed class FeatureExtractor
         "trade_imb_5s" => row.TradeImb5s ?? 0f,
         "trade_imb_15s" => row.TradeImb15s ?? 0f,
         "trade_imb_60s" => row.TradeImb60s ?? 0f,
+        "cvd_300s" => row.Cvd300s ?? 0f,
         "realized_vol_30s" => row.RealizedVol30s,
+        "vol_compression" => row.VolCompression,
+        "funding_rate_bps" => row.FundingRateBps,
+        "oi_delta_pct" => row.OiDeltaPct,
         "micro_minus_mid_bps" => row.MidPriceF64 > 0
             ? (float)((row.MicroPriceF64 - row.MidPriceF64) / row.MidPriceF64 * 10_000.0)
             : 0f,

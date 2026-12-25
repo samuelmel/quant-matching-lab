@@ -30,7 +30,11 @@ public static class ParquetWriters
             new DataField<float?>("trade_imb_5s"),
             new DataField<float?>("trade_imb_15s"),
             new DataField<float?>("trade_imb_60s"),
-            new DataField<float>("realized_vol_30s")
+            new DataField<float?>("cvd_300s"),
+            new DataField<float>("realized_vol_30s"),
+            new DataField<float>("vol_compression"),
+            new DataField<float>("funding_rate_bps"),
+            new DataField<float>("oi_delta_pct")
         );
 
         int n = rows.Count;
@@ -49,7 +53,11 @@ public static class ParquetWriters
         var ti5 = new float?[n];
         var ti15 = new float?[n];
         var ti60 = new float?[n];
+        var cvd300 = new float?[n];
         var vol = new float[n];
+        var volComp = new float[n];
+        var funding = new float[n];
+        var oiDelta = new float[n];
 
         for (int i = 0; i < n; i++)
         {
@@ -69,7 +77,11 @@ public static class ParquetWriters
             ti5[i] = r.TradeImb5s;
             ti15[i] = r.TradeImb15s;
             ti60[i] = r.TradeImb60s;
+            cvd300[i] = r.Cvd300s;
             vol[i] = r.RealizedVol30s;
+            volComp[i] = r.VolCompression;
+            funding[i] = r.FundingRateBps;
+            oiDelta[i] = r.OiDeltaPct;
         }
 
         using Stream fs = File.Create(outputPath);
@@ -92,7 +104,11 @@ public static class ParquetWriters
         await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[12], ti5));
         await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[13], ti15));
         await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[14], ti60));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[15], vol));
+        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[15], cvd300));
+        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[16], vol));
+        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[17], volComp));
+        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[18], funding));
+        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[19], oiDelta));
     }
 
     public static async Task WriteFillsAsync(string outputPath, IReadOnlyList<FillRecord> rows)

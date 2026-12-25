@@ -6,10 +6,11 @@ using System.Text.Json;
 namespace QuantEngine;
 
 /// <summary>
-/// Live Paper Trading (Shadow Mode) connected directly to OKX v5 public WebSocket
-/// (books 400-level L2 + trades). Runs the exact same Matching Engine, FeatureExtractor,
-/// ONNX model, and StrategyEngine in real time with zero real money at risk,
-/// persisting simulated fills, mark-to-market equity curve, and raw L2/trades for retraining.
+/// Production-hardened 24h-72h Live Paper Trading (Shadow Mode) connected to OKX v5 public WebSocket:
+///   - Subscribes to books (400-level L2), trades, funding-rate, and open-interest
+///   - Automatic reconnection with exponential backoff (1s -> 30s) + OKX "ping" keepalive
+///   - Periodic Parquet checkpoint flushes (every 5 minutes) + graceful Ctrl+C flush
+///   - Real-time telemetry: BBO, Maker Fill Rate %, GC Heap MB, reconnects, PnL, and MaxDD
 /// </summary>
 public sealed class PaperLiveRunner
 {
@@ -31,6 +32,7 @@ public sealed class PaperLiveRunner
         IInferenceModel model,
         string runId,
         int durationSeconds,
+        string? checkpointDir = null,
         CancellationToken ct = default)
     {
         var book = new MarketBookL2(_sim.ShadowTtlNs);
@@ -46,154 +48,233 @@ public sealed class PaperLiveRunner
         long nextEquitySnapTs = long.MinValue;
         int eventsProcessed = 0;
         int sampledCount = 0;
+        int reconnectCount = 0;
+        int makerOrdersSubmitted = 0;
+        int makerOrdersFilled = 0;
+
+        float currentFundingBps = 0f;
+        double prevOpenInterest = 0.0;
+        float currentOiDeltaPct = 0f;
 
         ulong monotonicSeq = 0;
         long? lastOkxSeq = null;
 
-        using var ws = new ClientWebSocket();
-        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
-
-        Console.WriteLine($"[paper-live] Connecting to OKX WebSocket ({OkxWsUrl}) for {instId} ({_cfg.Symbol}), duration={durationSeconds}s...");
-        await ws.ConnectAsync(new Uri(OkxWsUrl), ct);
-
-        string subJson = JsonSerializer.Serialize(new
-        {
-            op = "subscribe",
-            args = new object[]
-            {
-                new { channel = "books", instId },
-                new { channel = "trades", instId }
-            }
-        });
-        await ws.SendAsync(Encoding.UTF8.GetBytes(subJson), WebSocketMessageType.Text, true, ct);
-
         var deadline = DateTime.UtcNow.AddSeconds(durationSeconds);
         var lastLogTime = DateTime.UtcNow;
+        var lastCheckpointTime = DateTime.UtcNow;
+        int backoffSeconds = 1;
+
         var recvBuf = new byte[1024 * 256];
         using var ms = new MemoryStream();
 
-        while (DateTime.UtcNow < deadline && ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+        bool isPerp = instId.EndsWith("-SWAP", StringComparison.OrdinalIgnoreCase);
+
+        while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
         {
-            ms.SetLength(0);
-            WebSocketReceiveResult result;
+            using var ws = new ClientWebSocket();
+            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+
             try
             {
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                readCts.CancelAfter(TimeSpan.FromSeconds(3));
-                do
+                Console.WriteLine($"[paper-live] Connecting to OKX WebSocket ({OkxWsUrl}) for {instId} ({_cfg.Symbol}), remaining={(int)(deadline - DateTime.UtcNow).TotalSeconds}s (reconnects={reconnectCount})...");
+                await ws.ConnectAsync(new Uri(OkxWsUrl), ct);
+                backoffSeconds = 1;
+                lastOkxSeq = null;
+
+                var channels = new List<object>
                 {
-                    result = await ws.ReceiveAsync(recvBuf, readCts.Token);
-                    if (result.MessageType == WebSocketMessageType.Close) break;
-                    ms.Write(recvBuf, 0, result.Count);
-                } while (!result.EndOfMessage);
-            }
-            catch (OperationCanceledException)
-            {
-                continue;
-            }
-
-            if (ms.Length == 0) continue;
-
-            using var doc = JsonDocument.Parse(ms.GetBuffer().AsMemory(0, (int)ms.Length));
-            var root = doc.RootElement;
-            if (root.TryGetProperty("event", out _)) continue;
-            if (!root.TryGetProperty("arg", out var argEl) || !root.TryGetProperty("data", out var dataArr)) continue;
-
-            string channel = argEl.GetProperty("channel").GetString() ?? "";
-            string action = root.TryGetProperty("action", out var actEl) ? (actEl.GetString() ?? "") : "";
-
-            if (channel == "books")
-            {
-                foreach (var item in dataArr.EnumerateArray())
+                    new { channel = "books", instId },
+                    new { channel = "trades", instId }
+                };
+                if (isPerp)
                 {
-                    long tsEx = long.Parse(item.GetProperty("ts").GetString()!, CultureInfo.InvariantCulture) * 1_000_000L;
-                    long okxSeq = item.TryGetProperty("seqId", out var sEl) ? sEl.GetInt64() : 0;
-                    long prevSeq = item.TryGetProperty("prevSeqId", out var pEl) ? pEl.GetInt64() : okxSeq;
+                    channels.Add(new { channel = "funding-rate", instId });
+                    channels.Add(new { channel = "open-interest", instId });
+                }
 
-                    var bids = item.GetProperty("bids");
-                    var asks = item.GetProperty("asks");
+                string subJson = JsonSerializer.Serialize(new { op = "subscribe", args = channels });
+                await ws.SendAsync(Encoding.UTF8.GetBytes(subJson), WebSocketMessageType.Text, true, ct);
 
-                    if (action == "snapshot")
+                var lastPingTime = DateTime.UtcNow;
+
+                while (DateTime.UtcNow < deadline && ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+                {
+                    // OKX application-level ping keepalive every 20s
+                    if ((DateTime.UtcNow - lastPingTime).TotalSeconds >= 20)
                     {
-                        monotonicSeq++;
-                        lastOkxSeq = okxSeq;
-                        int total = bids.GetArrayLength() + asks.GetArrayLength();
-                        int idx = 0;
+                        lastPingTime = DateTime.UtcNow;
+                        await ws.SendAsync(Encoding.UTF8.GetBytes("ping"), WebSocketMessageType.Text, true, ct);
+                    }
 
-                        foreach (var lvl in bids.EnumerateArray())
+                    ms.SetLength(0);
+                    WebSocketReceiveResult result;
+                    try
+                    {
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readCts.CancelAfter(TimeSpan.FromSeconds(5));
+                        do
                         {
-                            byte evType = idx == 0 ? (byte)0 : (idx == total - 1 ? (byte)2 : (byte)1);
-                            ProcessL2(tsEx, evType, Side.Bid, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
-                            idx++;
-                        }
-                        foreach (var lvl in asks.EnumerateArray())
+                            result = await ws.ReceiveAsync(recvBuf, readCts.Token);
+                            if (result.MessageType == WebSocketMessageType.Close) break;
+                            ms.Write(recvBuf, 0, result.Count);
+                        } while (!result.EndOfMessage);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+
+                    if (ms.Length == 0) continue;
+
+                    // Ignore OKX "pong" keepalive responses
+                    if (ms.Length == 4 && ms.GetBuffer()[0] == (byte)'p' && ms.GetBuffer()[1] == (byte)'o')
+                        continue;
+
+                    using var doc = JsonDocument.Parse(ms.GetBuffer().AsMemory(0, (int)ms.Length));
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("event", out _)) continue;
+                    if (!root.TryGetProperty("arg", out var argEl) || !root.TryGetProperty("data", out var dataArr)) continue;
+
+                    string channel = argEl.GetProperty("channel").GetString() ?? "";
+                    string action = root.TryGetProperty("action", out var actEl) ? (actEl.GetString() ?? "") : "";
+
+                    if (channel == "funding-rate")
+                    {
+                        foreach (var item in dataArr.EnumerateArray())
                         {
-                            byte evType = idx == 0 ? (byte)0 : (idx == total - 1 ? (byte)2 : (byte)1);
-                            ProcessL2(tsEx, evType, Side.Ask, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
-                            idx++;
+                            if (item.TryGetProperty("fundingRate", out var frEl) &&
+                                double.TryParse(frEl.GetString(), CultureInfo.InvariantCulture, out double fr))
+                            {
+                                currentFundingBps = (float)(fr * 10_000.0);
+                                extractor.OnDerivativesUpdate(currentFundingBps, currentOiDeltaPct);
+                            }
                         }
                     }
-                    else if (action == "update")
+                    else if (channel == "open-interest")
                     {
-                        if (!lastOkxSeq.HasValue || prevSeq == okxSeq) continue;
-                        monotonicSeq += (prevSeq != lastOkxSeq.Value) ? 2UL : 1UL;
-                        lastOkxSeq = okxSeq;
+                        foreach (var item in dataArr.EnumerateArray())
+                        {
+                            if (item.TryGetProperty("oi", out var oiEl) &&
+                                double.TryParse(oiEl.GetString(), CultureInfo.InvariantCulture, out double oi) &&
+                                oi > 0)
+                            {
+                                if (prevOpenInterest > 0)
+                                    currentOiDeltaPct = (float)((oi - prevOpenInterest) / prevOpenInterest * 100.0);
+                                prevOpenInterest = oi;
+                                extractor.OnDerivativesUpdate(currentFundingBps, currentOiDeltaPct);
+                            }
+                        }
+                    }
+                    else if (channel == "books")
+                    {
+                        foreach (var item in dataArr.EnumerateArray())
+                        {
+                            long tsEx = long.Parse(item.GetProperty("ts").GetString()!, CultureInfo.InvariantCulture) * 1_000_000L;
+                            long okxSeq = item.TryGetProperty("seqId", out var sEl) ? sEl.GetInt64() : 0;
+                            long prevSeq = item.TryGetProperty("prevSeqId", out var pEl) ? pEl.GetInt64() : okxSeq;
 
-                        foreach (var lvl in bids.EnumerateArray())
-                        {
-                            ProcessL2(tsEx, 3, Side.Bid, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
+                            var bids = item.GetProperty("bids");
+                            var asks = item.GetProperty("asks");
+
+                            if (action == "snapshot")
+                            {
+                                monotonicSeq++;
+                                lastOkxSeq = okxSeq;
+                                int total = bids.GetArrayLength() + asks.GetArrayLength();
+                                int idx = 0;
+
+                                foreach (var lvl in bids.EnumerateArray())
+                                {
+                                    byte evType = idx == 0 ? (byte)0 : (idx == total - 1 ? (byte)2 : (byte)1);
+                                    ProcessL2(tsEx, evType, Side.Bid, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
+                                    idx++;
+                                }
+                                foreach (var lvl in asks.EnumerateArray())
+                                {
+                                    byte evType = idx == 0 ? (byte)0 : (idx == total - 1 ? (byte)2 : (byte)1);
+                                    ProcessL2(tsEx, evType, Side.Ask, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
+                                    idx++;
+                                }
+                            }
+                            else if (action == "update")
+                            {
+                                if (!lastOkxSeq.HasValue || prevSeq == okxSeq) continue;
+                                monotonicSeq += (prevSeq != lastOkxSeq.Value) ? 2UL : 1UL;
+                                lastOkxSeq = okxSeq;
+
+                                foreach (var lvl in bids.EnumerateArray())
+                                    ProcessL2(tsEx, 3, Side.Bid, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
+                                foreach (var lvl in asks.EnumerateArray())
+                                    ProcessL2(tsEx, 3, Side.Ask, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
+                            }
                         }
-                        foreach (var lvl in asks.EnumerateArray())
+                    }
+                    else if (channel == "trades")
+                    {
+                        foreach (var item in dataArr.EnumerateArray())
                         {
-                            ProcessL2(tsEx, 3, Side.Ask, ParseRaw(lvl[0].GetString()!, _cfg.PriceScale), ParseRaw(lvl[1].GetString()!, _cfg.QtyScale), monotonicSeq);
+                            long tsEx = long.Parse(item.GetProperty("ts").GetString()!, CultureInfo.InvariantCulture) * 1_000_000L;
+                            long priceRaw = ParseRaw(item.GetProperty("px").GetString()!, _cfg.PriceScale);
+                            long qtyRaw = ParseRaw(item.GetProperty("sz").GetString()!, _cfg.QtyScale);
+                            byte aggSide = string.Equals(item.GetProperty("side").GetString(), "buy", StringComparison.OrdinalIgnoreCase) ? (byte)0 : (byte)1;
+
+                            eventsProcessed++;
+                            DrainOrders(tsEx);
+                            DrainStrategy(tsEx);
+
+                            long tsVis = tsEx + _cfg.FeedLatencyNs;
+                            extractor.OnTrade(tsVis, qtyRaw, aggSide);
+
+                            if (book.Health == BookHealth.Healthy)
+                            {
+                                long lastBidDelta = book.GetLastDeltaTsNs(Side.Bid, priceRaw);
+                                long lastAskDelta = book.GetLastDeltaTsNs(Side.Ask, priceRaw);
+                                foreach (var mf in botBook.OnMarketTrade(priceRaw, qtyRaw, tsEx, lastBidDelta, lastAskDelta))
+                                {
+                                    if (mf.FullyFilled) makerOrdersFilled++;
+                                    long ackVis = queues.ScheduleReturn(ReturnEventKind.Fill, mf.OrderId, mf.Side, mf.PriceRaw, mf.FillQtyRaw, true, mf.FullyFilled, mf.TsExecutionNs, mf.Reason);
+                                    accounting.ApplyFill(mf.OrderId, mf.Side, OrderType.Limit, true, mf.PriceRaw, mf.FillQtyRaw, mf.PriceRaw, mf.TsDecisionNs, mf.TsReleaseNs, mf.TsExecutionNs, ackVis, mf.Reason);
+                                }
+                            }
                         }
+                    }
+
+                    // Telemetry every 5s
+                    if ((DateTime.UtcNow - lastLogTime).TotalSeconds >= 5 && book.HasBbo)
+                    {
+                        lastLogTime = DateTime.UtcNow;
+                        long mark = (book.BestBidPrice + book.BestAskPrice) / 2;
+                        double bid = (double)book.BestBidPrice / _cfg.PriceScale;
+                        double ask = (double)book.BestAskPrice / _cfg.PriceScale;
+                        double eq = (double)accounting.CalcTotalEquityQuoteRaw(mark) / _cfg.QuoteScale;
+                        double heapMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+                        double fillRate = makerOrdersSubmitted > 0 ? (100.0 * makerOrdersFilled / makerOrdersSubmitted) : 0.0;
+                        Console.WriteLine($"[paper-live] BBO={bid:F2}/{ask:F2} | Events={eventsProcessed} | Samples={sampledCount} | Fills={accounting.Fills.Count} | MakerFillRate={fillRate:F1}% | FR={currentFundingBps:F2}bps | Eq={eq:F2} | MaxDD={accounting.MaxDrawdownBps}bps | Heap={heapMb:F1}MB | Reconn={reconnectCount}");
+                    }
+
+                    // Periodic Parquet checkpoint every 5 minutes (safe for 24h-72h runs)
+                    if (!string.IsNullOrEmpty(checkpointDir) && (DateTime.UtcNow - lastCheckpointTime).TotalMinutes >= 5)
+                    {
+                        lastCheckpointTime = DateTime.UtcNow;
+                        await ParquetWriters.WriteFillsAsync(Path.Combine(checkpointDir, "fills.parquet"), accounting.Fills);
+                        await ParquetWriters.WriteEquityCurveAsync(Path.Combine(checkpointDir, "equity_curve.parquet"), accounting.EquitySnapshots);
+                        Console.WriteLine($"[paper-live] Checkpoint saved ({accounting.Fills.Count} fills, {accounting.EquitySnapshots.Count} equity snapshots).");
                     }
                 }
             }
-            else if (channel == "trades")
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                foreach (var item in dataArr.EnumerateArray())
-                {
-                    long tsEx = long.Parse(item.GetProperty("ts").GetString()!, CultureInfo.InvariantCulture) * 1_000_000L;
-                    long priceRaw = ParseRaw(item.GetProperty("px").GetString()!, _cfg.PriceScale);
-                    long qtyRaw = ParseRaw(item.GetProperty("sz").GetString()!, _cfg.QtyScale);
-                    byte aggSide = string.Equals(item.GetProperty("side").GetString(), "buy", StringComparison.OrdinalIgnoreCase) ? (byte)0 : (byte)1;
-
-                    eventsProcessed++;
-                    DrainOrders(tsEx);
-                    DrainStrategy(tsEx);
-
-                    long tsVis = tsEx + _cfg.FeedLatencyNs;
-                    extractor.OnTrade(tsVis, qtyRaw, aggSide);
-
-                    if (book.Health == BookHealth.Healthy)
-                    {
-                        long lastBidDelta = book.GetLastDeltaTsNs(Side.Bid, priceRaw);
-                        long lastAskDelta = book.GetLastDeltaTsNs(Side.Ask, priceRaw);
-                        foreach (var mf in botBook.OnMarketTrade(priceRaw, qtyRaw, tsEx, lastBidDelta, lastAskDelta))
-                        {
-                            long ackVis = queues.ScheduleReturn(ReturnEventKind.Fill, mf.OrderId, mf.Side, mf.PriceRaw, mf.FillQtyRaw, true, mf.FullyFilled, mf.TsExecutionNs, mf.Reason);
-                            accounting.ApplyFill(mf.OrderId, mf.Side, OrderType.Limit, true, mf.PriceRaw, mf.FillQtyRaw, mf.PriceRaw, mf.TsDecisionNs, mf.TsReleaseNs, mf.TsExecutionNs, ackVis, mf.Reason);
-                        }
-                    }
-                }
+                Console.WriteLine("[paper-live] Graceful shutdown requested (Ctrl+C).");
+                break;
             }
-
-            if ((DateTime.UtcNow - lastLogTime).TotalSeconds >= 5 && book.HasBbo)
+            catch (Exception ex)
             {
-                lastLogTime = DateTime.UtcNow;
-                long mark = (book.BestBidPrice + book.BestAskPrice) / 2;
-                double bid = (double)book.BestBidPrice / _cfg.PriceScale;
-                double ask = (double)book.BestAskPrice / _cfg.PriceScale;
-                double eq = (double)accounting.CalcTotalEquityQuoteRaw(mark) / _cfg.QuoteScale;
-                Console.WriteLine($"[paper-live] BBO={bid:F2}/{ask:F2} | Events={eventsProcessed} | Samples={sampledCount} | Pos={accounting.NetPositionRaw} | Fills={accounting.Fills.Count} | Equity={eq:F2} | MaxDD={accounting.MaxDrawdownBps}bps");
+                reconnectCount++;
+                Console.Error.WriteLine($"[paper-live] WebSocket error: {ex.Message}. Reconnecting in {backoffSeconds}s...");
+                try { await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct); }
+                catch (OperationCanceledException) { break; }
+                backoffSeconds = Math.Min(30, backoffSeconds * 2);
             }
-        }
-
-        if (ws.State == WebSocketState.Open)
-        {
-            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Done", CancellationToken.None); }
-            catch { /* ignore close race */ }
         }
 
         long finalMark = book.HasBbo ? (book.BestBidPrice + book.BestAskPrice) / 2 : 0;
@@ -225,6 +306,7 @@ public sealed class PaperLiveRunner
             {
                 foreach (var mf in botBook.ProcessPriceThrough(book.BestBidPrice, book.BestAskPrice, tsEx))
                 {
+                    if (mf.FullyFilled) makerOrdersFilled++;
                     long ackVis = queues.ScheduleReturn(ReturnEventKind.Fill, mf.OrderId, mf.Side, mf.PriceRaw, mf.FillQtyRaw, true, mf.FullyFilled, mf.TsExecutionNs, mf.Reason);
                     accounting.ApplyFill(mf.OrderId, mf.Side, OrderType.Limit, true, mf.PriceRaw, mf.FillQtyRaw, mf.PriceRaw, mf.TsDecisionNs, mf.TsReleaseNs, mf.TsExecutionNs, ackVis, mf.Reason);
                 }
@@ -291,6 +373,7 @@ public sealed class PaperLiveRunner
                     long rem = cmd.QtyRaw - filledTotal;
                     if (cmd.OrderType == OrderType.Limit && rem > 0)
                     {
+                        makerOrdersSubmitted++;
                         long qtyAhead = book.GetEffectiveQty(cmd.Side, cmd.PriceRaw, execTs);
                         botBook.AddPassiveOrder(cmd.OrderId, cmd.Side, cmd.PriceRaw, rem, qtyAhead, cmd.TsDecisionNs, cmd.TsReleaseNs, cmd.Reason);
                         queues.ScheduleReturn(ReturnEventKind.OrderAck, cmd.OrderId, cmd.Side, cmd.PriceRaw, rem, true, false, execTs, cmd.Reason);
@@ -298,6 +381,7 @@ public sealed class PaperLiveRunner
                 }
                 else
                 {
+                    makerOrdersSubmitted++;
                     long qtyAhead = book.GetEffectiveQty(cmd.Side, cmd.PriceRaw, execTs);
                     botBook.AddPassiveOrder(cmd.OrderId, cmd.Side, cmd.PriceRaw, cmd.QtyRaw, qtyAhead, cmd.TsDecisionNs, cmd.TsReleaseNs, cmd.Reason);
                     queues.ScheduleReturn(ReturnEventKind.OrderAck, cmd.OrderId, cmd.Side, cmd.PriceRaw, cmd.QtyRaw, true, false, execTs, cmd.Reason);

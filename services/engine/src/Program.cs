@@ -35,6 +35,7 @@ var holidays = HolidayCalendar.Load(Path.Combine(configDir, "holidays.yaml"));
 
 string l2Path = Path.Combine(dataDir, "raw", "l2_book", $"symbol={symbol}", $"date={date}");
 string tradesPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={date}");
+string derivPath = Path.Combine(dataDir, "raw", "derivatives", $"symbol={symbol}", $"date={date}");
 
 switch (command)
 {
@@ -42,7 +43,7 @@ switch (command)
     {
         var runner = new ReplayRunner(instCfg, simCfg, holidays);
         Console.WriteLine($"[export-features] Loading raw Parquet for {symbol} ({date})...");
-        var events = await StreamMerger.LoadAndMergeAsync(l2Path, tradesPath);
+        var events = await StreamMerger.LoadAndMergeAsync(l2Path, tradesPath, derivPath);
         var features = runner.ExportFeatures(events);
         string outPath = Path.Combine(dataDir, "features", $"symbol={symbol}", $"date={date}", "features.parquet");
         await ParquetWriters.WriteFeaturesAsync(outPath, features);
@@ -54,7 +55,7 @@ switch (command)
     {
         var runner = new ReplayRunner(instCfg, simCfg, holidays);
         Console.WriteLine($"[replay] Loading raw Parquet for {symbol} ({date}), run_id={runId}, model={modelPrefix}...");
-        var events = await StreamMerger.LoadAndMergeAsync(l2Path, tradesPath);
+        var events = await StreamMerger.LoadAndMergeAsync(l2Path, tradesPath, derivPath);
 
         string onnxPath = Path.Combine(dataDir, "models", $"{modelPrefix}.onnx");
         string metaPath = Path.Combine(dataDir, "models", $"{modelPrefix}.meta.json");
@@ -78,16 +79,19 @@ switch (command)
     case "live":
     {
         int durationS = int.Parse(GetArg(args, "--duration-s", "60")!);
-        string instId = GetArg(args, "--inst-id") ?? (symbol.Contains("PERP", StringComparison.OrdinalIgnoreCase) ? "BTC-USDT-SWAP" : "BTC-USDT");
+        string instId = GetArg(args, "--inst-id") ?? ResolveOkxInstId(symbol);
 
         string onnxPath = Path.Combine(dataDir, "models", $"{modelPrefix}.onnx");
         string metaPath = Path.Combine(dataDir, "models", $"{modelPrefix}.meta.json");
         using var model = new OnnxInferenceModel(onnxPath, metaPath);
 
-        var paperRunner = new PaperLiveRunner(instCfg, simCfg, holidays);
-        var (summary, accounting) = await paperRunner.RunAsync(instId, model, runId, durationS);
-
         string resDir = Path.Combine(dataDir, "results", $"run_id={runId}");
+        var paperRunner = new PaperLiveRunner(instCfg, simCfg, holidays);
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        var (summary, accounting) = await paperRunner.RunAsync(instId, model, runId, durationS, resDir, cts.Token);
+
         string fillsPath = Path.Combine(resDir, "fills.parquet");
         string eqPath = Path.Combine(resDir, "equity_curve.parquet");
 
@@ -103,3 +107,14 @@ switch (command)
         Console.Error.WriteLine($"Unknown command '{command}'. Expected: export-features | replay | paper-live");
         return 1;
 }
+
+static string ResolveOkxInstId(string sym) => sym.ToUpperInvariant() switch
+{
+    "BTCUSDT_PERP" => "BTC-USDT-SWAP",
+    "ETHUSDT_PERP" => "ETH-USDT-SWAP",
+    "BTCUSDT_SPOT" => "BTC-USDT",
+    "ETHUSDT_SPOT" => "ETH-USDT",
+    _ => sym.Contains("PERP", StringComparison.OrdinalIgnoreCase)
+        ? $"{sym.Replace("USDT_PERP", "", StringComparison.OrdinalIgnoreCase)}-USDT-SWAP"
+        : $"{sym.Replace("USDT_SPOT", "", StringComparison.OrdinalIgnoreCase)}-USDT"
+};

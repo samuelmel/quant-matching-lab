@@ -24,7 +24,11 @@ L2_FEATURES = [
     "trade_imb_5s",
     "trade_imb_15s",
     "trade_imb_60s",
+    "cvd_300s",
     "realized_vol_30s",
+    "vol_compression",
+    "funding_rate_bps",
+    "oi_delta_pct",
     "micro_minus_mid_bps",
 ]
 
@@ -123,21 +127,25 @@ def train_and_export(
     ts = df["ts_visible_ns"].to_numpy()
     t_barrier = df["t_barrier_ns"].to_numpy()
 
-    classes = [-1, 0, 1]
-    class_to_idx = {c: i for i, c in enumerate(classes)}
-    y = np.array([class_to_idx[v] for v in y_raw], dtype=np.int32)
+    all_classes = [-1, 0, 1]
+    counts = {c: int(np.sum(y_raw == c)) for c in all_classes}
+    present_classes = [c for c in all_classes if counts[c] > 0]
+    if len(present_classes) < 2:
+        raise ValueError(f"Need at least 2 classes to train LightGBM, got class counts={counts}")
 
-    counts = {c: int(np.sum(y_raw == c)) for c in classes}
-    print(f"[trainer] Loaded {len(y)} rows across {len(dates)} day(s) ({', '.join(dates)}). Class counts={counts}")
+    class_to_idx = {c: i for i, c in enumerate(present_classes)}
+    y = np.array([class_to_idx[v] for v in y_raw], dtype=np.int32)
+    is_binary = len(present_classes) == 2
+
+    print(f"[trainer] Loaded {len(y)} rows across {len(dates)} day(s) ({', '.join(dates)}). Class counts={counts} (mode={'binary' if is_binary else 'multiclass'})")
 
     splits = purged_walk_forward_splits(ts, t_barrier, n_splits=3, embargo_pct=0.02)
     val_accs: list[float] = []
     val_f1s: list[float] = []
 
     # Strongly regularized LightGBM to prevent overfitting microstructure noise
-    lgb_params = dict(
-        objective="multiclass",
-        num_class=3,
+    lgb_params: dict = dict(
+        objective="binary" if is_binary else "multiclass",
         n_estimators=100,
         learning_rate=0.03,
         max_depth=4,
@@ -153,8 +161,12 @@ def train_and_export(
         n_jobs=1,
         verbose=-1,
     )
+    if not is_binary:
+        lgb_params["num_class"] = len(present_classes)
 
     for fold_i, (tr_idx, te_idx) in enumerate(splits):
+        if len(np.unique(y[tr_idx])) < 2:
+            continue
         clf = lgb.LGBMClassifier(**lgb_params)
         clf.fit(X[tr_idx], y[tr_idx])
         preds = clf.predict(X[te_idx])
@@ -192,7 +204,7 @@ def train_and_export(
         "k1_tp": k1_tp,
         "k2_sl": k2_sl,
         "max_hold_s": max_hold_s,
-        "classes": classes,
+        "classes": present_classes,
         "class_counts": counts,
         "walk_forward_mean_acc": float(np.mean(val_accs)) if val_accs else 0.0,
         "walk_forward_mean_macro_f1": float(np.mean(val_f1s)) if val_f1s else 0.0,

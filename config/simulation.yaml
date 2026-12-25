@@ -18,7 +18,8 @@ simulation:
     maker_entry_ttl_ms: 15000            # Expira entrada passiva nao preenchida em 15s (nunca persegue a mercado)
     stop_loss_order_type: "taker_market" # Stop sempre garante saida via Market
     take_profit_order_type: "maker_bbo"  # TP passivo para capturar taxa Maker (0.02%)
-    vertical_barrier_order_type: "maker_bbo" # Timeout tenta sair como Maker primeiro (reduz 95% Taker)
+    vertical_barrier_order_type: "maker_bbo" # Timeout tenta sair como Maker primeiro
+    vertical_maker_fallback_ms: 10000        # Se nao preencher em 10s, cancela e fecha Taker Market
     cooldown_after_exit_ms: 60000        # Cooldown de 60s apos fechar posicao (evita entradas correlacionadas)
 
   risk:

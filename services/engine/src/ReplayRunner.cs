@@ -35,7 +35,11 @@ public sealed class ReplayRunner
         foreach (var ev in events)
         {
             long tsVisible = ev.TsExchangeNs + _cfg.FeedLatencyNs;
-            if (ev.Priority == MarketEventKind.Trade)
+            if (ev.Priority == MarketEventKind.Derivatives)
+            {
+                extractor.OnDerivativesUpdate(ev.FundingRateBps, ev.OiDeltaPct);
+            }
+            else if (ev.Priority == MarketEventKind.Trade)
             {
                 extractor.OnTrade(tsVisible, ev.QtyRaw, ev.AggressorSideRaw);
             }
@@ -83,7 +87,11 @@ public sealed class ReplayRunner
             DrainStrategyVisibleEvents(nowExchangeNs, queues, feedFeatureQueue, strategy, risk.KillSwitchTriggered);
 
             // 3. Apply market event on exchange clock
-            if (ev.Priority == MarketEventKind.Trade)
+            if (ev.Priority == MarketEventKind.Derivatives)
+            {
+                extractor.OnDerivativesUpdate(ev.FundingRateBps, ev.OiDeltaPct);
+            }
+            else if (ev.Priority == MarketEventKind.Trade)
             {
                 long tsVisible = nowExchangeNs + _cfg.FeedLatencyNs;
                 extractor.OnTrade(tsVisible, ev.QtyRaw, ev.AggressorSideRaw);

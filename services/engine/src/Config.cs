@@ -160,10 +160,12 @@ public sealed class ExecutionConfig
     public string StopLossOrderType { get; set; } = "taker_market";
     public string TakeProfitOrderType { get; set; } = "maker_bbo";
     public string VerticalBarrierOrderType { get; set; } = "maker_bbo";
+    public long VerticalMakerFallbackMs { get; set; } = 10_000;
     public long CooldownAfterExitMs { get; set; } = 60_000;
 
     public long MakerCancelReplaceNs => MakerCancelReplaceMs * 1_000_000L;
     public long MakerEntryTtlNs => MakerEntryTtlMs * 1_000_000L;
+    public long VerticalMakerFallbackNs => VerticalMakerFallbackMs * 1_000_000L;
     public long CooldownAfterExitNs => CooldownAfterExitMs * 1_000_000L;
 }
 

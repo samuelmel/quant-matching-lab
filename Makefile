@@ -40,8 +40,17 @@ load-okx-history:
 champion-challenger:
 	$(PYTHON) services/ml_pipeline/champion_challenger.py --symbol $(SYMBOL) --train-dates 2026-12-19,2026-12-20,2026-12-21 --eval-dates 2026-12-22,2026-12-23 --config-dir config --data-dir data
 
+champion-challenger-eth-30d:
+	$(PYTHON) services/ml_pipeline/champion_challenger.py --symbol ETHUSDT_PERP --train-days 21 --eval-days 9 --end-date 2026-12-23 --max-rows-per-day 30000 --config-dir config --data-dir data
+
+champion-challenger-eth-90d:
+	$(PYTHON) services/ml_pipeline/champion_challenger.py --symbol ETHUSDT_PERP --train-days 60 --eval-days 30 --end-date 2026-12-23 --max-rows-per-day 30000 --config-dir config --data-dir data
+
 paper-live:
 	dotnet run --project services/engine/src/QuantEngine.csproj -c Release -- paper-live --symbol $(SYMBOL) --run-id paper_live_001 --duration-s 30 --config-dir config --data-dir data
+
+paper-live-24h:
+	dotnet run --project services/engine/src/QuantEngine.csproj -c Release -- paper-live --symbol ETHUSDT_PERP --run-id paper_live_eth_24h --duration-s 86400 --config-dir config --data-dir data
 
 e2e: test synthetic export-features train replay report
 
