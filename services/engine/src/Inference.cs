@@ -50,10 +50,17 @@ public interface IInferenceModel : IDisposable
     ModelPrediction Predict(in FeatureRow row);
 }
 
+public interface IMetaInferenceModel : IDisposable
+{
+    ModelMetadata Metadata { get; }
+    double PredictMetaProb(in DollarBarRecord bar);
+}
+
 /// <summary>
 /// In-process ONNX Runtime inference engine for LightGBM models exported from Python.
+/// Supports both L2 FeatureRow (3-class/binary) and DollarBarRecord (binary Meta-Labeling).
 /// </summary>
-public sealed class OnnxInferenceModel : IInferenceModel
+public sealed class OnnxInferenceModel : IInferenceModel, IMetaInferenceModel
 {
     private readonly InferenceSession _session;
     private readonly string _inputName;
@@ -93,35 +100,56 @@ public sealed class OnnxInferenceModel : IInferenceModel
             _buffer[i] = FeatureExtractor.ExtractNamedFeature(in row, Metadata.Features[i]);
         }
 
+        var arr = RunRawProbabilities();
+        double pShort = 0, pNeutral = 1, pLong = 0;
+        AssignFromArray(arr, ref pShort, ref pNeutral, ref pLong);
+        return new ModelPrediction(pShort, pNeutral, pLong);
+    }
+
+    /// <summary>
+    /// Binary Meta-Labeling prediction: returns P(label == 1), i.e., probability that the
+    /// Primary Causal signal reaches net-of-cost Take-Profit before Stop-Loss/Timeout.
+    /// </summary>
+    public double PredictMetaProb(in DollarBarRecord bar)
+    {
+        for (int i = 0; i < Metadata.Features.Count; i++)
+        {
+            _buffer[i] = DollarBarBuilder.ExtractBarFeature(in bar, Metadata.Features[i]);
+        }
+
+        var arr = RunRawProbabilities();
+        for (int i = 0; i < Math.Min(arr.Length, Metadata.Classes.Count); i++)
+        {
+            if (Metadata.Classes[i] == 1) return arr[i];
+        }
+        return arr.Length >= 2 ? arr[1] : 0.0;
+    }
+
+    private float[] RunRawProbabilities()
+    {
         var tensor = new DenseTensor<float>(_buffer, new[] { 1, _buffer.Length });
         var inputs = new List<NamedOnnxValue>(1) { NamedOnnxValue.CreateFromTensor(_inputName, tensor) };
 
         using var results = _session.Run(inputs);
         var probResult = results.First(r => r.Name == _probOutputName);
 
-        double pShort = 0, pNeutral = 1, pLong = 0;
-
-        // Handle ZipMap (sequence of maps) or raw float tensor [1, 3]
         if (probResult.Value is Tensor<float> probTensor)
         {
-            AssignFromArray(probTensor.ToArray(), ref pShort, ref pNeutral, ref pLong);
-        }
-        else
-        {
-            var seq = probResult.AsEnumerable<NamedOnnxValue>();
-            var firstMap = seq.FirstOrDefault()?.AsDictionary<long, float>();
-            if (firstMap != null)
-            {
-                firstMap.TryGetValue(-1, out float s);
-                firstMap.TryGetValue(0, out float n);
-                firstMap.TryGetValue(1, out float l);
-                pShort = s;
-                pNeutral = n;
-                pLong = l;
-            }
+            return probTensor.ToArray();
         }
 
-        return new ModelPrediction(pShort, pNeutral, pLong);
+        var seq = probResult.AsEnumerable<NamedOnnxValue>();
+        var firstMap = seq.FirstOrDefault()?.AsDictionary<long, float>();
+        if (firstMap != null)
+        {
+            var outArr = new float[Metadata.Classes.Count];
+            for (int i = 0; i < Metadata.Classes.Count; i++)
+            {
+                firstMap.TryGetValue(Metadata.Classes[i], out outArr[i]);
+            }
+            return outArr;
+        }
+        return Array.Empty<float>();
     }
 
     private void AssignFromArray(float[] arr, ref double pShort, ref double pNeutral, ref double pLong)

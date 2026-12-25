@@ -9,6 +9,18 @@ simulation:
     sample_policy: "on_bbo_or_top10_change"
     min_sample_interval_ms: 250          # Regido por ts_visible_ns (nunca wall-clock)
 
+  dollar_bars:
+    target_bars_per_day: 64              # Media de ~22.5 min por barra (janela 15-30 min)
+    threshold_lookback_days: 7           # Mediana dos ultimos 7 dias (estritamente < D, zero look-ahead)
+    max_bar_duration_s: 3600             # Timeout de 1h em madrugadas paradas
+    maker_entry_ttl_s: 120               # TTL de 120s para Trade-Through Maker na entrada
+    vertical_maker_fallback_s: 15        # Timeout vertical tenta Maker por 15s antes de Taker fallback
+    taker_slippage_bps: 2                # Slippage conservador de 2 bps em SL/Taker Market
+    primary_vol_comp_max: 0.80           # Regra primaria: compressao ATR_4/ATR_24 < 0.80
+    primary_cvd_zscore_min: 1.20         # Regra primaria: |cvd_zscore_20| > 1.20
+    meta_prob_threshold: 0.55            # Limiar de probabilidade do Meta-Modelo binario (1 = TP liquido)
+    vertical_barrier_bars: 4             # Barreira vertical em 4 Dollar Bars (~1.5h)
+
   execution:
     entry_mode: "maker_bbo"              # Maker-First: prioriza entrada passiva no BBO
     prob_threshold_maker: 0.58           # Probabilidade minima para entrada passiva (Maker)

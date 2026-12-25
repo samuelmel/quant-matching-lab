@@ -1,4 +1,7 @@
-"""Triple Barrier Method labeling aligned with Strategy.cs."""
+"""Triple Barrier Method labeling:
+  - L2 feature labeling (legacy)
+  - Rota A Dollar Bar Meta-Labeling with exact tick-level intra-bar TP vs SL disambiguation
+"""
 from __future__ import annotations
 
 import math
@@ -14,7 +17,7 @@ def estimate_round_trip_cost(inst_cfg: dict[str, Any]) -> float:
     fee_model = inst_cfg["fee_model"]
     if fee_model == "percentage_ppm":
         return (2.0 * inst_cfg.get("taker_fee_ppm", 500)) / 1_000_000.0
-    return 0.0002
+    return 0.0004
 
 
 def apply_triple_barrier(
@@ -24,16 +27,6 @@ def apply_triple_barrier(
     k2_sl: float = 1.5,
     max_hold_s: int = 60,
 ) -> pl.DataFrame:
-    """
-    Mirrors Strategy.cs Triple Barrier exits:
-      - Upper barrier (TP): +round_trip_cost + k1_tp * max(realized_vol_30s, 0.0005)
-      - Lower barrier (SL): -k2_sl * max(realized_vol_30s, 0.0005)
-      - Vertical barrier: max_hold_s seconds
-    Labels:
-      +1 = Upper barrier hit first (Long signal)
-      -1 = Lower barrier hit first (Short signal)
-       0 = Vertical timeout / Neutral
-    """
     if df.height == 0:
         return df.with_columns(
             pl.lit(0, dtype=pl.Int8).alias("label"),
@@ -80,6 +73,113 @@ def apply_triple_barrier(
 
     return df.with_columns(
         pl.Series("label", labels, dtype=pl.Int8),
+        pl.Series("t_barrier_ns", t_barrier, dtype=pl.Int64),
+    )
+
+
+def apply_dollar_bar_meta_labeling(
+    bars_df: pl.DataFrame,
+    trades_ts_ns: np.ndarray,
+    trades_price_raw: np.ndarray,
+    inst_cfg: dict[str, Any],
+    k1_tp: float = 2.0,
+    k2_sl: float = 1.0,
+    vertical_bars: int = 4,
+) -> pl.DataFrame:
+    """
+    Rota A Meta-Labeling with exact tick-level intra-bar disambiguation:
+      - Evaluates only candidate bars where primary_signal != 0 (+1 Long, -1 Short).
+      - TP = entry +/- max(3 * round_trip_cost, k1_tp * ATR_12)
+      - SL = entry -/+ k2_sl * ATR_12
+      - Vertical Barrier = ts_close_ns of bar[i + vertical_bars]
+      - Scans real ticks in raw/trades using np.searchsorted to determine with exactness
+        whether SL hit BEFORE TP (trade-through on TP), producing binary meta_label:
+          1 = primary signal hit net-of-cost TP first (or positive vertical exit > 2x cost)
+          0 = hit SL or non-profitable timeout
+    """
+    n = bars_df.height
+    if n == 0:
+        return bars_df.with_columns(
+            pl.lit(0, dtype=pl.Int8).alias("meta_label"),
+            pl.lit(0, dtype=pl.Int64).alias("t_barrier_ns"),
+        )
+
+    ps = int(inst_cfg["price_scale"])
+    tick = int(inst_cfg["tick_size_raw"])
+    rt_cost = estimate_round_trip_cost(inst_cfg)
+
+    ts_close = bars_df["ts_close_ns"].to_numpy()
+    ts_vis = bars_df["ts_visible_ns"].to_numpy()
+    close_raw = bars_df["close_raw"].to_numpy()
+    atr12 = bars_df["atr_12_f64"].to_numpy()
+    primary = bars_df["primary_signal"].to_numpy()
+
+    meta_labels = np.zeros(n, dtype=np.int8)
+    t_barrier = np.copy(ts_close)
+
+    for i in range(n):
+        sig = int(primary[i])
+        if sig == 0:
+            continue
+
+        entry_px = int(close_raw[i])
+        if entry_px <= 0:
+            continue
+
+        end_bar_idx = min(n - 1, i + vertical_bars)
+        deadline_ns = int(ts_close[end_bar_idx])
+        start_ns = int(ts_vis[i])
+
+        min_tp_delta = int(math.ceil(entry_px * (3.0 * rt_cost)))
+        atr_raw = int(round(float(atr12[i]) * ps))
+        tp_delta = max(min_tp_delta, int(round(k1_tp * atr_raw)))
+        sl_delta = max(tick * 2, int(round(k2_sl * atr_raw)))
+
+        if sig > 0:
+            tp_px = entry_px + tp_delta
+            sl_px = max(tick, entry_px - sl_delta)
+        else:
+            tp_px = max(tick, entry_px - tp_delta)
+            sl_px = entry_px + sl_delta
+
+        lo = int(np.searchsorted(trades_ts_ns, start_ns, side="left"))
+        hi = int(np.searchsorted(trades_ts_ns, deadline_ns, side="right"))
+
+        lbl = 0
+        hit_ts = deadline_ns
+
+        if lo < hi:
+            win_px = trades_price_raw[lo:hi]
+            win_ts = trades_ts_ns[lo:hi]
+            if sig > 0:
+                # Strict trade-through for TP (px > tp_px), immediate touch for SL (px <= sl_px)
+                tp_hits = np.flatnonzero(win_px > tp_px)
+                sl_hits = np.flatnonzero(win_px <= sl_px)
+            else:
+                tp_hits = np.flatnonzero(win_px < tp_px)
+                sl_hits = np.flatnonzero(win_px >= sl_px)
+
+            first_tp = int(tp_hits[0]) if len(tp_hits) > 0 else -1
+            first_sl = int(sl_hits[0]) if len(sl_hits) > 0 else -1
+
+            if first_tp >= 0 and (first_sl < 0 or first_tp < first_sl):
+                lbl = 1
+                hit_ts = int(win_ts[first_tp])
+            elif first_sl >= 0:
+                lbl = 0
+                hit_ts = int(win_ts[first_sl])
+            else:
+                # Vertical timeout: profitable only if net of round-trip cost
+                final_px = int(win_px[-1])
+                ret = (final_px - entry_px) / entry_px if sig > 0 else (entry_px - final_px) / entry_px
+                lbl = 1 if ret > (1.5 * rt_cost) else 0
+                hit_ts = int(win_ts[-1])
+
+        meta_labels[i] = lbl
+        t_barrier[i] = hit_ts
+
+    return bars_df.with_columns(
+        pl.Series("meta_label", meta_labels, dtype=pl.Int8),
         pl.Series("t_barrier_ns", t_barrier, dtype=pl.Int64),
     )
 

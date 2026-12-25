@@ -424,6 +424,84 @@ public class EngineAcceptanceTests
         Assert.Contains(cmds27, c => c.Kind == CommandKind.NewOrder && c.OrderType == OrderType.Market && c.Reason == ExitReason.VerticalTimeout);
     }
 
+    // 10. DollarBar Threshold & Funding Rate Zero Look-Ahead
+    [Fact]
+    public void Test10_DollarBarNoLookAhead()
+    {
+        // Day D threshold computed strictly from previous 7 days (< D): median([100, 200, 300, 400, 500]) = 300
+        var prevDays = new List<Int128> { 500, 100, 300, 400, 200 };
+        Int128 thresh = DollarBarBuilder.ComputeCausalDailyThreshold(prevDays, targetBarsPerDay: 10, fallbackThresholdQuoteRaw: 1);
+        Assert.Equal((Int128)30, thresh);
+
+        // Funding rate lookup MUST ignore future settlement (ts_effective_ns > ts_close_ns)
+        var funding = new List<FundingPoint>
+        {
+            new(1_000_000_000L, 1.0f),
+            new(2_000_000_000L, 2.5f),
+            new(3_000_000_000L, 99.9f), // future relative to ts_close = 2.5s
+        };
+        var (fr, _) = DollarBarBuilder.LookupCausalFunding(funding, tsCloseNs: 2_500_000_000L);
+        Assert.Equal(2.5f, fr, 2);
+
+        // Before first settlement -> 0.0
+        var (frBefore, _) = DollarBarBuilder.LookupCausalFunding(funding, tsCloseNs: 500_000_000L);
+        Assert.Equal(0.0f, frBefore, 2);
+    }
+
+    // 11. Conservative Trade-Through Maker Fill
+    [Fact]
+    public void Test11_TradeThroughMakerFill()
+    {
+        var (inst, sim, _) = LoadConfigs();
+        var eth = inst["ETHUSDT_PERP"];
+        long p100 = 100 * eth.PriceScale;
+        long p9999 = p100 - eth.TickSizeRaw; // 99.99
+        long p10001 = p100 + eth.TickSizeRaw; // 100.01
+
+        // Buy Limit at 100.00: does NOT fill at 100.00 or 100.01; fills ONLY at 99.99
+        Assert.False(TradesOnlyReplayRunner.IsTradeThrough(Side.Bid, p100, p100));
+        Assert.False(TradesOnlyReplayRunner.IsTradeThrough(Side.Bid, p100, p10001));
+        Assert.True(TradesOnlyReplayRunner.IsTradeThrough(Side.Bid, p100, p9999));
+
+        // Sell Limit at 100.00: does NOT fill at 100.00 or 99.99; fills ONLY at 100.01
+        Assert.False(TradesOnlyReplayRunner.IsTradeThrough(Side.Ask, p100, p100));
+        Assert.False(TradesOnlyReplayRunner.IsTradeThrough(Side.Ask, p100, p9999));
+        Assert.True(TradesOnlyReplayRunner.IsTradeThrough(Side.Ask, p100, p10001));
+
+        // Full TradesOnlyReplayRunner integration: entry limit at 100.00 (close 100.01 - 1 tick)
+        long sec = 1_000_000_000L;
+        var bar = new DollarBarRecord(
+            1, 10 * sec, 20 * sec, 20 * sec + eth.FeedLatencyNs,
+            p10001, p10001, p10001, p10001,
+            eth.QtyScale, eth.QuoteScale, eth.QtyScale, 0, 1, false,
+            0.5f, 0.8f, 2.0f, 1.0f, 0.5f, 0f, 0f, 0f, 0f, 3f, 0f, 1f,
+            1.0, PrimarySignal: 1);
+
+        // Trade at 21s prints 100.00 (touch only -> NO fill); trade at 22s prints 99.99 (trade-through -> 100% MAKER fill!)
+        var trades = new List<MarketEvent>
+        {
+            new(20 * sec, 20 * sec, MarketEventKind.Trade, 1, 255, Side.Bid, 0, p10001, eth.QtyScale),
+            new(21 * sec, 21 * sec, MarketEventKind.Trade, 2, 255, Side.Ask, 1, p100, eth.QtyScale),
+            new(22 * sec, 22 * sec, MarketEventKind.Trade, 3, 255, Side.Ask, 1, p9999, eth.QtyScale),
+        };
+
+        using var metaModel = new AlwaysApproveMetaModel();
+        var runner = new TradesOnlyReplayRunner(eth, sim);
+        var (_, acc) = runner.RunDayReplay(trades, new List<DollarBarRecord> { bar }, metaModel, "tt_test");
+
+        Assert.Single(acc.Fills);
+        Assert.Equal((byte)0, acc.Fills[0].LiquidityFlag); // MAKER
+        Assert.Equal(p100, acc.Fills[0].FillPriceRaw);
+        Assert.Equal(22 * sec, acc.Fills[0].TsExecutionNs); // Filled at 22s (99.99), NOT 21s (100.00)!
+    }
+
+    private sealed class AlwaysApproveMetaModel : IMetaInferenceModel
+    {
+        public ModelMetadata Metadata { get; } = new() { K1Tp = 2.0, K2Sl = 1.0, Classes = new() { 0, 1 } };
+        public double PredictMetaProb(in DollarBarRecord bar) => 0.90;
+        public void Dispose() { }
+    }
+
     private static List<MarketEvent> BuildSyntheticBtcStream(InstrumentConfig btc, long startNs, int steps)
     {
         var list = new List<MarketEvent>();

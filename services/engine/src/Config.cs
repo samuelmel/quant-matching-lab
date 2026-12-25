@@ -130,6 +130,7 @@ public sealed class SimulationConfig
     public string QueueCancelPolicy { get; set; } = "conservative";
     public long ShadowTtlMs { get; set; } = 750;
     public SamplingConfig Sampling { get; set; } = new();
+    public DollarBarsConfig DollarBars { get; set; } = new();
     public ExecutionConfig Execution { get; set; } = new();
     public RiskConfig Risk { get; set; } = new();
 
@@ -140,6 +141,24 @@ public sealed class SimulationConfig
 
     public long ShadowTtlNs => ShadowTtlMs * 1_000_000L;
     public long EquitySnapshotIntervalNs => EquitySnapshotIntervalMs * 1_000_000L;
+}
+
+public sealed class DollarBarsConfig
+{
+    public int TargetBarsPerDay { get; set; } = 64;
+    public int ThresholdLookbackDays { get; set; } = 7;
+    public long MaxBarDurationS { get; set; } = 3600;
+    public long MakerEntryTtlS { get; set; } = 120;
+    public long VerticalMakerFallbackS { get; set; } = 15;
+    public int TakerSlippageBps { get; set; } = 2;
+    public double PrimaryVolCompMax { get; set; } = 0.80;
+    public double PrimaryCvdZscoreMin { get; set; } = 1.20;
+    public double MetaProbThreshold { get; set; } = 0.55;
+    public int VerticalBarrierBars { get; set; } = 4;
+
+    public long MaxBarDurationNs => MaxBarDurationS * 1_000_000_000L;
+    public long MakerEntryTtlNs => MakerEntryTtlS * 1_000_000_000L;
+    public long VerticalMakerFallbackNs => VerticalMakerFallbackS * 1_000_000_000L;
 }
 
 public sealed class SamplingConfig

@@ -103,8 +103,117 @@ switch (command)
         return 0;
     }
 
+    case "export-bars":
+    {
+        string datesArg = GetArg(args, "--dates") ?? date;
+        var dateList = datesArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Array.Sort(dateList, StringComparer.Ordinal);
+
+        string fundingPath = Path.Combine(dataDir, "raw", "funding", $"symbol={symbol}", "funding.parquet");
+        var fundingHistory = await DollarBarBuilder.ReadFundingHistoryAsync(fundingPath);
+        Console.WriteLine($"[export-bars] Loaded {fundingHistory.Count} funding records from {fundingPath}");
+
+        var builder = new DollarBarBuilder(instCfg, simCfg);
+        var prevDailyNotionals = new List<Int128>();
+        Int128 fallbackThreshold = (Int128)10_000_000 * instCfg.QuoteScale; // $10M fallback for day 0
+
+        foreach (var d in dateList)
+        {
+            string trPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={d}");
+            var trades = await StreamMerger.ReadTradeEventsAsync(trPath);
+            trades.Sort(StreamMerger.CompareMarketEvents);
+
+            // Causal threshold strictly from previous days (< d), never using day d's own volume!
+            var lookback = prevDailyNotionals.Count > simCfg.DollarBars.ThresholdLookbackDays
+                ? prevDailyNotionals.GetRange(prevDailyNotionals.Count - simCfg.DollarBars.ThresholdLookbackDays, simCfg.DollarBars.ThresholdLookbackDays)
+                : prevDailyNotionals;
+
+            Int128 dayNotional = DollarBarBuilder.ComputeDayTotalNotional(instCfg, trades);
+            Int128 threshold = prevDailyNotionals.Count > 0
+                ? DollarBarBuilder.ComputeCausalDailyThreshold(lookback, simCfg.DollarBars.TargetBarsPerDay, fallbackThreshold)
+                : (dayNotional > 0 ? dayNotional / simCfg.DollarBars.TargetBarsPerDay : fallbackThreshold);
+
+            var bars = builder.BuildBarsForDay(trades, threshold, fundingHistory);
+            string outPath = Path.Combine(dataDir, "bars", $"symbol={symbol}", $"date={d}", "bars.parquet");
+            await DollarBarBuilder.WriteDollarBarsAsync(outPath, bars);
+            Console.WriteLine($"[export-bars] {d}: {trades.Count:N0} trades -> {bars.Count} DollarBars -> {outPath}");
+
+            if (dayNotional > 0) prevDailyNotionals.Add(dayNotional);
+        }
+        return 0;
+    }
+
+    case "replay-bars":
+    {
+        string datesArg = GetArg(args, "--dates") ?? date;
+        var dateList = datesArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Array.Sort(dateList, StringComparer.Ordinal);
+
+        string fundingPath = Path.Combine(dataDir, "raw", "funding", $"symbol={symbol}", "funding.parquet");
+        var fundingHistory = await DollarBarBuilder.ReadFundingHistoryAsync(fundingPath);
+
+        string onnxPath = Path.Combine(dataDir, "models", $"{modelPrefix}.onnx");
+        string metaPath = Path.Combine(dataDir, "models", $"{modelPrefix}.meta.json");
+        using var metaModel = new OnnxInferenceModel(onnxPath, metaPath);
+
+        var builder = new DollarBarBuilder(instCfg, simCfg);
+        var prevDailyNotionals = new List<Int128>();
+        Int128 fallbackThreshold = (Int128)10_000_000 * instCfg.QuoteScale;
+
+        // Pre-load lookback days if --warmup-dates is provided so eval day 0 has causal threshold & ATR/CVD state
+        string? warmupArg = GetArg(args, "--warmup-dates");
+        if (!string.IsNullOrEmpty(warmupArg))
+        {
+            var warmupDates = warmupArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Array.Sort(warmupDates, StringComparer.Ordinal);
+            foreach (var wd in warmupDates)
+            {
+                string wTrPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={wd}");
+                var wTrades = await StreamMerger.ReadTradeEventsAsync(wTrPath);
+                wTrades.Sort(StreamMerger.CompareMarketEvents);
+                Int128 wNotional = DollarBarBuilder.ComputeDayTotalNotional(instCfg, wTrades);
+                var lookback = prevDailyNotionals.Count > simCfg.DollarBars.ThresholdLookbackDays
+                    ? prevDailyNotionals.GetRange(prevDailyNotionals.Count - simCfg.DollarBars.ThresholdLookbackDays, simCfg.DollarBars.ThresholdLookbackDays)
+                    : prevDailyNotionals;
+                Int128 thresh = prevDailyNotionals.Count > 0
+                    ? DollarBarBuilder.ComputeCausalDailyThreshold(lookback, simCfg.DollarBars.TargetBarsPerDay, fallbackThreshold)
+                    : (wNotional > 0 ? wNotional / simCfg.DollarBars.TargetBarsPerDay : fallbackThreshold);
+                builder.BuildBarsForDay(wTrades, thresh, fundingHistory);
+                if (wNotional > 0) prevDailyNotionals.Add(wNotional);
+            }
+        }
+
+        var runner = new TradesOnlyReplayRunner(instCfg, simCfg);
+        foreach (var d in dateList)
+        {
+            string trPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={d}");
+            var trades = await StreamMerger.ReadTradeEventsAsync(trPath);
+            trades.Sort(StreamMerger.CompareMarketEvents);
+
+            var lookback = prevDailyNotionals.Count > simCfg.DollarBars.ThresholdLookbackDays
+                ? prevDailyNotionals.GetRange(prevDailyNotionals.Count - simCfg.DollarBars.ThresholdLookbackDays, simCfg.DollarBars.ThresholdLookbackDays)
+                : prevDailyNotionals;
+            Int128 dayNotional = DollarBarBuilder.ComputeDayTotalNotional(instCfg, trades);
+            Int128 threshold = prevDailyNotionals.Count > 0
+                ? DollarBarBuilder.ComputeCausalDailyThreshold(lookback, simCfg.DollarBars.TargetBarsPerDay, fallbackThreshold)
+                : (dayNotional > 0 ? dayNotional / simCfg.DollarBars.TargetBarsPerDay : fallbackThreshold);
+
+            var bars = builder.BuildBarsForDay(trades, threshold, fundingHistory);
+            if (dayNotional > 0) prevDailyNotionals.Add(dayNotional);
+
+            string dayRunId = dateList.Length == 1 ? runId : $"{runId}_{d.Replace("-", "")}";
+            var (summary, accounting) = runner.RunDayReplay(trades, bars, metaModel, dayRunId);
+
+            string resDir = Path.Combine(dataDir, "results", $"run_id={dayRunId}");
+            await ParquetWriters.WriteFillsAsync(Path.Combine(resDir, "fills.parquet"), accounting.Fills);
+            await ParquetWriters.WriteEquityCurveAsync(Path.Combine(resDir, "equity_curve.parquet"), accounting.EquitySnapshots);
+            Console.WriteLine($"[replay-bars] {d} (run={dayRunId}): Trades={summary.EventsProcessed:N0}, Signals={summary.FeaturesSampled}, Fills={summary.TotalFills}, MaxDD={summary.MaxDrawdownBps}bps");
+        }
+        return 0;
+    }
+
     default:
-        Console.Error.WriteLine($"Unknown command '{command}'. Expected: export-features | replay | paper-live");
+        Console.Error.WriteLine($"Unknown command '{command}'. Expected: export-features | replay | export-bars | replay-bars | paper-live");
         return 1;
 }
 

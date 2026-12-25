@@ -1,7 +1,7 @@
-"""OKX v5 Market Connector (Perpetual & Spot — BTC/ETH):
-  - Live L2 400-level Order Book + Trades via WebSocket (wss://ws.okx.com/ws/v5/public)
-  - Historical daily trades archive loader (single day or 30-90 day range) from static.okx.com
-  - Historical Funding Rate & Open Interest fetcher from OKX v5 public REST API -> derivatives Parquet
+"""OKX v5 Market Connector (Rota A — 100% Real Trades + Paginated Funding History + Live L2 WS):
+  - --mode history: Downloads 100% of real trades from static.okx.com (NO 30k truncation, NO synthetic L1 book!)
+    and fetches full paginated 8h Funding Rate history into data/raw/funding/symbol=<SYM>/funding.parquet.
+  - --mode ws: Collects real 400-level L2 Order Book + trades via wss://ws.okx.com/ws/v5/public.
 """
 from __future__ import annotations
 
@@ -20,10 +20,9 @@ import websockets
 
 from base import MarketConnector
 
-DERIVATIVES_SCHEMA = {
-    "ts_exchange_ns": pl.Int64,
+FUNDING_SCHEMA = {
+    "ts_effective_ns": pl.Int64,
     "funding_rate_bps": pl.Float32,
-    "oi_delta_pct": pl.Float32,
 }
 
 
@@ -49,7 +48,6 @@ class OkxConnector(MarketConnector):
         "{yyyymmdd}/{inst_id}-trades-{date_str}.zip"
     )
     FUNDING_HIST_URL = "https://www.okx.com/api/v5/public/funding-rate-history?instId={inst_id}&limit=100"
-    OI_HIST_URL = "https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume?ccy={ccy}&period=5m"
 
     def __init__(self, symbol: str, inst_id: str, config_dir: Path, data_dir: Path) -> None:
         super().__init__(symbol, config_dir, data_dir)
@@ -60,79 +58,98 @@ class OkxConnector(MarketConnector):
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def fetch_derivatives_for_date(self, date_str: str) -> Path | None:
+    def fetch_paginated_funding_history(self, days: int = 120) -> Path | None:
         """
-        Fetches OKX historical Funding Rate (8h) and 5m Open Interest % change,
-        writes aligned derivatives events for `date_str` into data/raw/derivatives/.
+        Fetches paginated 8h Funding Rate history covering at least `days` days
+        (3 settlements/day -> ~360 rows for 120 days) into data/raw/funding/symbol=<SYM>/funding.parquet.
+        ts_effective_ns is the official settlement timestamp (zero look-ahead).
         """
         if not self.inst_id.endswith("-SWAP"):
             return None
 
-        ccy = self.inst_id.split("-")[0]
-        day_start_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        day_start_ms = int(day_start_dt.timestamp() * 1000)
-        day_end_ms = day_start_ms + 86_400_000
+        target_records = max(100, days * 3 + 60)
+        seen: dict[int, float] = {}
+        after_ms: int | None = None
 
-        funding_points: list[tuple[int, float]] = []
-        try:
-            fr_resp = self._http_get_json(self.FUNDING_HIST_URL.format(inst_id=self.inst_id))
-            for item in fr_resp.get("data", []):
+        while len(seen) < target_records:
+            url = self.FUNDING_HIST_URL.format(inst_id=self.inst_id)
+            if after_ms is not None:
+                url += f"&after={after_ms}"
+            try:
+                resp = self._http_get_json(url)
+            except Exception as exc:
+                print(f"[okx_funding] Warning: fetch stopped ({exc})")
+                break
+
+            batch = resp.get("data", [])
+            if not batch:
+                break
+
+            oldest_ms = None
+            added = 0
+            for item in batch:
                 ts_ms = int(item["fundingTime"])
                 fr_bps = float(item["fundingRate"]) * 10_000.0
-                funding_points.append((ts_ms, fr_bps))
-            funding_points.sort(key=lambda x: x[0])
-        except Exception as exc:
-            print(f"[okx_deriv] Warning: funding rate fetch failed ({exc})")
+                if ts_ms not in seen:
+                    seen[ts_ms] = fr_bps
+                    added += 1
+                if oldest_ms is None or ts_ms < oldest_ms:
+                    oldest_ms = ts_ms
 
-        oi_points: list[tuple[int, float]] = []
-        bar_ms = 300_000  # 5m bar duration -> shift open ts to close ts to prevent 5m look-ahead bias!
-        try:
-            oi_resp = self._http_get_json(self.OI_HIST_URL.format(ccy=ccy))
-            raw_oi = sorted(
-                [(int(r[0]), float(r[1])) for r in oi_resp.get("data", [])],
-                key=lambda x: x[0],
-            )
-            for idx in range(1, len(raw_oi)):
-                prev_oi = raw_oi[idx - 1][1]
-                cur_open_ts, cur_oi = raw_oi[idx]
-                cur_close_ts = cur_open_ts + bar_ms
-                delta_pct = ((cur_oi - prev_oi) / prev_oi * 100.0) if prev_oi > 0 else 0.0
-                if day_start_ms <= cur_close_ts < day_end_ms:
-                    oi_points.append((cur_close_ts, delta_pct))
-        except Exception as exc:
-            print(f"[okx_deriv] Warning: OI history fetch failed ({exc})")
+            if added == 0 or oldest_ms is None:
+                break
+            after_ms = oldest_ms
+            time.sleep(0.15)
 
-        def latest_funding_bps(ts_ms: int) -> float:
-            val = 0.0
-            for ft, fr in funding_points:
-                if ft <= ts_ms:
-                    val = fr
-                else:
-                    break
-            return val
+        rows = sorted([(ts_ms * 1_000_000, float(fr)) for ts_ms, fr in seen.items()], key=lambda x: x[0])
+        out_dir = self.data_dir / "raw" / "funding" / f"symbol={self.symbol}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / "funding.parquet"
+        pl.DataFrame(rows, schema=FUNDING_SCHEMA, orient="row").write_parquet(out_path, compression="zstd")
+        print(f"[okx_funding] Wrote {len(rows)} paginated 8h funding settlements -> {out_path}")
+        return out_path
 
-        rows: list[tuple[int, float, float]] = []
-        # Always emit start-of-day funding baseline
-        rows.append((day_start_ms * 1_000_000, float(latest_funding_bps(day_start_ms)), 0.0))
+    def load_historical_trades_full(self, date_str: str) -> Path:
+        """
+        Downloads 100% of real trades for `date_str` from static.okx.com using vectorized Polars
+        (NO truncation, NO synthetic L1 book generation).
+        """
+        yyyymmdd = date_str.replace("-", "")
+        url = self.HIST_TRADES_URL.format(yyyymmdd=yyyymmdd, inst_id=self.inst_id, date_str=date_str)
+        print(f"[okx_history] Downloading 100% real trades: {url} ...")
 
-        for ts_ms, oi_delta in oi_points:
-            rows.append((ts_ms * 1_000_000, float(latest_funding_bps(ts_ms)), float(oi_delta)))
+        req = urllib.request.Request(url, headers={"User-Agent": "QuantMatchingLab/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            zip_bytes = resp.read()
 
-        for ft, fr in funding_points:
-            if day_start_ms <= ft < day_end_ms:
-                rows.append((ft * 1_000_000, float(fr), 0.0))
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            csv_name = zf.namelist()[0]
+            with zf.open(csv_name) as f:
+                raw_df = pl.read_csv(f)
 
-        rows.sort(key=lambda r: r[0])
+        # Vectorized conversion to exact fixed-point schema (fast even for 500k+ trades/day)
+        trades_df = raw_df.select(
+            (pl.col("created_time").cast(pl.Int64) * 1_000_000).alias("ts_exchange_ns"),
+            (pl.col("created_time").cast(pl.Int64) * 1_000_000).alias("ts_local_ns"),
+            pl.lit(self.symbol, dtype=pl.String).alias("symbol"),
+            pl.col("trade_id").cast(pl.UInt64).alias("trade_id"),
+            (pl.col("price").cast(pl.Float64) * self.price_scale).round(0).cast(pl.Int64).alias("price_raw"),
+            (pl.col("size").cast(pl.Float64) * self.qty_scale).round(0).cast(pl.Int64).clip(lower_bound=1).alias("qty_raw"),
+            pl.when(pl.col("side").str.to_lowercase() == "buy")
+            .then(pl.lit(0, dtype=pl.UInt8))
+            .otherwise(pl.lit(1, dtype=pl.UInt8))
+            .alias("aggressor_side"),
+        ).sort(["ts_exchange_ns", "trade_id"])
 
-        out_dir = self.data_dir / "raw" / "derivatives" / f"symbol={self.symbol}" / f"date={date_str}"
+        out_dir = self.data_dir / "raw" / "trades" / f"symbol={self.symbol}" / f"date={date_str}"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / "part-000.parquet"
-        pl.DataFrame(rows, schema=DERIVATIVES_SCHEMA, orient="row").write_parquet(out_path, compression="zstd")
-        print(f"[okx_deriv] Wrote {len(rows)} funding/OI records -> {out_path}")
+        trades_df.write_parquet(out_path, compression="zstd")
+        print(f"[okx_history] Saved {trades_df.height:,} FULL real trades -> {out_path}")
         return out_path
 
     async def collect_ws(self, duration_s: int = 30, date_override: str | None = None) -> None:
-        """Collects real-time L2 depth (books) + trades from OKX v5 public WebSocket."""
+        """Collects real 400-level L2 depth (books) + trades from OKX v5 public WebSocket."""
         l2_rows: list[tuple] = []
         trade_rows: list[tuple] = []
         date_str = date_override or datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -212,100 +229,42 @@ class OkxConnector(MarketConnector):
         print(f"[okx_l2] Collected {len(l2_rows)} L2 events -> {out_l2}")
         print(f"[okx_l2] Collected {len(trade_rows)} trades    -> {out_tr}")
 
-    def load_historical_trades(self, date_str: str, max_rows: int = 200_000) -> None:
-        yyyymmdd = date_str.replace("-", "")
-        url = self.HIST_TRADES_URL.format(yyyymmdd=yyyymmdd, inst_id=self.inst_id, date_str=date_str)
-        print(f"[okx_history] Downloading {url} ...")
-
-        req = urllib.request.Request(url, headers={"User-Agent": "QuantMatchingLab/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            zip_bytes = resp.read()
-
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            csv_name = zf.namelist()[0]
-            with zf.open(csv_name) as f:
-                df = pl.read_csv(f, n_rows=max_rows)
-
-        tick = int(self.inst_cfg["tick_size_raw"])
-        trade_rows: list[tuple] = []
-        l2_rows: list[tuple] = []
-
-        seq = 1
-        prev_bid = None
-        prev_ask = None
-
-        for idx, r in enumerate(df.iter_rows(named=True)):
-            ts_ms = int(r["created_time"])
-            ts_ns = ts_ms * 1_000_000
-            trade_id = int(r["trade_id"])
-            price_raw = self.to_price_raw(r["price"])
-            qty_raw = max(1, self.to_qty_raw(r["size"]))
-            agg_side = 0 if str(r["side"]).lower() == "buy" else 1
-
-            trade_rows.append((ts_ns, ts_ns, self.symbol, trade_id, price_raw, qty_raw, agg_side))
-
-            bid_p = price_raw - tick if agg_side == 0 else price_raw
-            ask_p = price_raw if agg_side == 0 else price_raw + tick
-            if bid_p >= ask_p:
-                ask_p = bid_p + tick
-
-            if idx == 0:
-                l2_rows.append((ts_ns, ts_ns, self.symbol, 0, 0, bid_p, qty_raw * 5, seq))
-                l2_rows.append((ts_ns, ts_ns, self.symbol, 2, 1, ask_p, qty_raw * 5, seq))
-            else:
-                if prev_bid is not None and prev_bid != bid_p:
-                    seq += 1
-                    l2_rows.append((ts_ns, ts_ns, self.symbol, 3, 0, prev_bid, 0, seq))
-                if prev_ask is not None and prev_ask != ask_p:
-                    seq += 1
-                    l2_rows.append((ts_ns, ts_ns, self.symbol, 3, 1, prev_ask, 0, seq))
-
-                seq += 1
-                l2_rows.append((ts_ns, ts_ns, self.symbol, 3, 0, bid_p, qty_raw * 5, seq))
-                seq += 1
-                l2_rows.append((ts_ns, ts_ns, self.symbol, 3, 1, ask_p, qty_raw * 5, seq))
-
-            prev_bid = bid_p
-            prev_ask = ask_p
-
-        out_l2 = self.write_l2_batch(l2_rows, date_str, 0)
-        out_tr = self.write_trades_batch(trade_rows, date_str, 0)
-        print(f"[okx_history] Loaded {len(trade_rows)} historical trades -> {out_tr}")
-        print(f"[okx_history] Built  {len(l2_rows)} L1 book events          -> {out_l2}")
-        self.fetch_derivatives_for_date(date_str)
-
-    def run(self, mode: str = "ws", duration_s: int = 30, date_str: str | None = None, days: int = 1, max_rows: int = 200_000) -> None:
+    def run(self, mode: str = "ws", duration_s: int = 30, date_str: str | None = None, days: int = 1, force: bool = False) -> None:
         if mode == "history":
             if not date_str:
                 raise ValueError("--date YYYY-MM-DD (end date) is required in history mode")
+            self.fetch_paginated_funding_history(days=max(days + 30, 120))
             end_d = date_cls.fromisoformat(date_str)
             for offset in range(days - 1, -1, -1):
                 d_str = (end_d - timedelta(days=offset)).isoformat()
-                l2_file = self.data_dir / "raw" / "l2_book" / f"symbol={self.symbol}" / f"date={d_str}" / "part-000.parquet"
-                if l2_file.exists():
-                    print(f"[okx_history] Skipping {d_str} (already cached).")
-                    continue
-                self.load_historical_trades(date_str=d_str, max_rows=max_rows)
+                tr_file = self.data_dir / "raw" / "trades" / f"symbol={self.symbol}" / f"date={d_str}" / "part-000.parquet"
+                if tr_file.exists() and not force:
+                    # Verify cached file is not an old 25k/30k truncated file
+                    n_rows = pl.scan_parquet(tr_file).select(pl.len()).collect().item()
+                    if n_rows > 35_000:
+                        print(f"[okx_history] Skipping {d_str} (cached full file: {n_rows:,} trades).")
+                        continue
+                self.load_historical_trades_full(date_str=d_str)
         else:
             asyncio.run(self.collect_ws(duration_s=duration_s, date_override=date_str))
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="OKX v5 L2 WebSocket, Historical Trades & Derivatives Connector")
+    parser = argparse.ArgumentParser(description="OKX v5 Full Historical Trades + Funding & Live L2 WS Connector")
     parser.add_argument("--mode", choices=["ws", "history"], default="ws")
-    parser.add_argument("--symbol", default="ETHUSDT_PERP", help="BTCUSDT_PERP, ETHUSDT_PERP, BTCUSDT_SPOT")
-    parser.add_argument("--inst-id", default=None, help="OKX instId override")
+    parser.add_argument("--symbol", default="ETHUSDT_PERP")
+    parser.add_argument("--inst-id", default=None)
     parser.add_argument("--date", default=None, help="YYYY-MM-DD (end date for history mode)")
-    parser.add_argument("--days", type=int, default=1, help="Number of trailing days to load in history mode (e.g. 30 or 90)")
-    parser.add_argument("--duration-s", type=int, default=30, help="Collection duration in seconds (ws mode)")
-    parser.add_argument("--max-rows", type=int, default=200_000, help="Max historical trade rows per day")
+    parser.add_argument("--days", type=int, default=1, help="Number of trailing days to load")
+    parser.add_argument("--force", action="store_true", help="Re-download even if cached")
+    parser.add_argument("--duration-s", type=int, default=30)
     parser.add_argument("--config-dir", default="config")
     parser.add_argument("--data-dir", default="data")
     args = parser.parse_args()
 
     inst_id = args.inst_id or resolve_okx_inst_id(args.symbol)
     conn = OkxConnector(args.symbol, inst_id, Path(args.config_dir), Path(args.data_dir))
-    conn.run(mode=args.mode, duration_s=args.duration_s, date_str=args.date, days=args.days, max_rows=args.max_rows)
+    conn.run(mode=args.mode, duration_s=args.duration_s, date_str=args.date, days=args.days, force=args.force)
 
 
 if __name__ == "__main__":
