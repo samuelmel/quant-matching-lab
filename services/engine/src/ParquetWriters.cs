@@ -173,27 +173,31 @@ public static class ParquetWriters
             slip[i] = r.SlippageBps;
         }
 
-        using Stream fs = File.Create(outputPath);
-        using var writer = await ParquetWriter.CreateAsync(schema, fs);
-        writer.CompressionMethod = CompressionMethod.Zstd;
+        string tmpPath = outputPath + ".tmp";
+        using (Stream fs = File.Create(tmpPath))
+        using (var writer = await ParquetWriter.CreateAsync(schema, fs))
+        {
+            writer.CompressionMethod = CompressionMethod.Zstd;
 
-        using var rg = writer.CreateRowGroup();
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[0], runId));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[1], tsDec));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[2], tsRel));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[3], tsExe));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[4], tsAck));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[5], ordId));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[6], sym));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[7], side));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[8], otype));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[9], reason));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[10], liq));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[11], price));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[12], qty));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[13], fee));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[14], pnl));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[15], slip));
+            using var rg = writer.CreateRowGroup();
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[0], runId));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[1], tsDec));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[2], tsRel));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[3], tsExe));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[4], tsAck));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[5], ordId));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[6], sym));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[7], side));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[8], otype));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[9], reason));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[10], liq));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[11], price));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[12], qty));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[13], fee));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[14], pnl));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[15], slip));
+        }
+        File.Move(tmpPath, outputPath, overwrite: true);
     }
 
     public static async Task WriteEquityCurveAsync(string outputPath, IReadOnlyList<EquitySnapshotRecord> rows)
@@ -240,20 +244,24 @@ public static class ParquetWriters
             dd[i] = r.DrawdownBps;
         }
 
-        using Stream fs = File.Create(outputPath);
-        using var writer = await ParquetWriter.CreateAsync(schema, fs);
-        writer.CompressionMethod = CompressionMethod.Zstd;
+        string tmpPath = outputPath + ".tmp";
+        using (Stream fs = File.Create(tmpPath))
+        using (var writer = await ParquetWriter.CreateAsync(schema, fs))
+        {
+            writer.CompressionMethod = CompressionMethod.Zstd;
 
-        using var rg = writer.CreateRowGroup();
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[0], runId));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[1], ts));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[2], sym));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[3], pos));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[4], avg));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[5], mark));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[6], real));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[7], unreal));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[8], eq));
-        await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[9], dd));
+            using var rg = writer.CreateRowGroup();
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[0], runId));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[1], ts));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[2], sym));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[3], pos));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[4], avg));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[5], mark));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[6], real));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[7], unreal));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[8], eq));
+            await rg.WriteColumnAsync(new DataColumn((DataField)schema.Fields[9], dd));
+        }
+        File.Move(tmpPath, outputPath, overwrite: true);
     }
 }

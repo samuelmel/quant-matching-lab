@@ -85,6 +85,7 @@ class OkxConnector(MarketConnector):
             print(f"[okx_deriv] Warning: funding rate fetch failed ({exc})")
 
         oi_points: list[tuple[int, float]] = []
+        bar_ms = 300_000  # 5m bar duration -> shift open ts to close ts to prevent 5m look-ahead bias!
         try:
             oi_resp = self._http_get_json(self.OI_HIST_URL.format(ccy=ccy))
             raw_oi = sorted(
@@ -93,10 +94,11 @@ class OkxConnector(MarketConnector):
             )
             for idx in range(1, len(raw_oi)):
                 prev_oi = raw_oi[idx - 1][1]
-                cur_ts, cur_oi = raw_oi[idx]
+                cur_open_ts, cur_oi = raw_oi[idx]
+                cur_close_ts = cur_open_ts + bar_ms
                 delta_pct = ((cur_oi - prev_oi) / prev_oi * 100.0) if prev_oi > 0 else 0.0
-                if day_start_ms <= cur_ts < day_end_ms:
-                    oi_points.append((cur_ts, delta_pct))
+                if day_start_ms <= cur_close_ts < day_end_ms:
+                    oi_points.append((cur_close_ts, delta_pct))
         except Exception as exc:
             print(f"[okx_deriv] Warning: OI history fetch failed ({exc})")
 
