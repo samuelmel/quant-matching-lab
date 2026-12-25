@@ -26,10 +26,11 @@ from trend_portfolio_backtester import (
 )
 
 BARS_PER_YEAR_4H = 6.0 * 365.0  # 2190 4H bars/year (crypto 24/7)
+BARS_PER_YEAR_1D = 365.0        # 365 1D bars/year (crypto 24/7)
 EULER_GAMMA = 0.5772156649015329
 
 
-def compute_dsr_from_returns(returns: np.ndarray, n_trials: int) -> Dict[str, float]:
+def compute_dsr_from_returns(returns: np.ndarray, n_trials: int, bars_per_year: float = BARS_PER_YEAR_4H) -> Dict[str, float]:
     T = len(returns)
     if T < 5:
         return {
@@ -44,11 +45,11 @@ def compute_dsr_from_returns(returns: np.ndarray, n_trials: int) -> Dict[str, fl
     mean_r = float(np.mean(returns))
     std_r = float(np.std(returns, ddof=1))
     sr_bar = mean_r / std_r if std_r > 0.0 else 0.0
-    sr_ann = sr_bar * math.sqrt(BARS_PER_YEAR_4H)
+    sr_ann = sr_bar * math.sqrt(bars_per_year)
 
     downside = returns[returns < 0.0]
     down_std = float(np.sqrt(np.mean(downside ** 2))) if len(downside) > 0 else 0.0
-    sortino_ann = (mean_r / down_std) * math.sqrt(BARS_PER_YEAR_4H) if down_std > 0.0 else 0.0
+    sortino_ann = (mean_r / down_std) * math.sqrt(bars_per_year) if down_std > 0.0 else 0.0
 
     # Skewness and non-excess kurtosis (normal = 3)
     if std_r > 0.0:
@@ -91,7 +92,13 @@ def calc_pf(vals: np.ndarray) -> float:
     return gains / losses
 
 
-def evaluate_run_duckdb(run_id: str, data_dir: Path, n_trials: int, initial_equity: float = 10_000.0) -> Dict[str, Any]:
+def evaluate_run_duckdb(
+    run_id: str,
+    data_dir: Path,
+    n_trials: int,
+    initial_equity: float = 10_000.0,
+    bars_per_year: float = BARS_PER_YEAR_4H,
+) -> Dict[str, Any]:
     res_dir = data_dir / "results" / f"run_id={run_id}"
     fills_path = res_dir / "fills.parquet"
     eq_path = res_dir / "equity_curve.parquet"
@@ -134,7 +141,7 @@ def evaluate_run_duckdb(run_id: str, data_dir: Path, n_trials: int, initial_equi
     heat_arr = np.array([r[6] for r in eq_rows], dtype=np.float64)
 
     returns = np.diff(eq_val) / np.maximum(eq_val[:-1], 1e-9) if len(eq_val) >= 2 else np.array([], dtype=np.float64)
-    dsr_stats = compute_dsr_from_returns(returns, n_trials)
+    dsr_stats = compute_dsr_from_returns(returns, n_trials, bars_per_year=bars_per_year)
 
     final_eq = float(eq_val[-1]) if len(eq_val) > 0 else initial_equity
     total_return_pct = (final_eq / initial_equity - 1.0) * 100.0
@@ -258,58 +265,104 @@ def evaluate_run_duckdb(run_id: str, data_dir: Path, n_trials: int, initial_equi
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Trend Following 4H Report + 3x3 Neighborhood Robustness Matrix")
-    parser.add_argument("--symbols", default=",".join(DEFAULT_BASKET))
-    parser.add_argument("--start-date", default="2022-01-01")
-    parser.add_argument("--end-date", default="2025-06-30")
-    parser.add_argument("--data-dir", default="data")
-    parser.add_argument("--unlock-oos", action="store_true")
-    parser.add_argument("--no-increment-trials", action="store_true")
-    args = parser.parse_args()
+def _make_mode_config(mode: str, donchian_n: int, trail_atr: float) -> BacktestConfig:
+    if mode == "4h":
+        return BacktestConfig(
+            timeframe="4H",
+            donchian_n=donchian_n,
+            ema_len=200,
+            atr_len=20,
+            init_stop_atr=2.5,
+            trail_atr=trail_atr,
+            liquidity_lookback_bars=180,
+            max_gross_leverage=2.0,
+            taker_fee_rate=0.0005,
+            allow_short=True,
+            enable_funding=True,
+        )
+    if mode == "perp_1d":
+        return BacktestConfig(
+            timeframe="1D",
+            donchian_n=donchian_n,
+            ema_len=50,
+            atr_len=14,
+            init_stop_atr=2.0,
+            trail_atr=trail_atr,
+            liquidity_lookback_bars=30,
+            max_gross_leverage=2.0,
+            taker_fee_rate=0.0005,
+            allow_short=True,
+            enable_funding=True,
+        )
+    if mode == "spot_1d_long_only":
+        return BacktestConfig(
+            timeframe="1D",
+            donchian_n=donchian_n,
+            ema_len=50,
+            atr_len=14,
+            init_stop_atr=2.0,
+            trail_atr=trail_atr,
+            liquidity_lookback_bars=30,
+            max_gross_leverage=1.0,
+            taker_fee_rate=0.0010,  # OKX Spot VIP 0 real: 10 bps/side
+            allow_short=False,
+            enable_funding=False,
+        )
+    raise ValueError(f"Unknown mode: {mode}")
 
-    d0 = dt.date.fromisoformat(args.start_date)
-    d1 = dt.date.fromisoformat(args.end_date)
-    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
-    data_dir = Path(args.data_dir)
 
-    # Increment trials counter for the central run (+1)
-    tc_path = data_dir / "models" / "trials_counter.json"
-    n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
-    if not args.no_increment_trials:
-        n_trials += 1
-        tc_path.parent.mkdir(parents=True, exist_ok=True)
-        tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
+def run_mode_suite(
+    mode: str,
+    symbols: List[str],
+    d0: dt.date,
+    d1: dt.date,
+    data_dir: Path,
+    n_trials: int,
+    unlock_oos: bool = False,
+) -> Dict[str, Any]:
+    tf = "4H" if mode == "4h" else "1D"
+    bars_per_year = BARS_PER_YEAR_4H if tf == "4H" else BARS_PER_YEAR_1D
+    candles, funding = load_basket_data(symbols, data_dir, timeframe=tf)
 
-    candles, funding = load_basket_data(symbols, data_dir)
+    if mode == "4h":
+        central_n, central_tr = 60, 3.5
+        grid_ns, grid_trails = [48, 60, 72], [3.0, 3.5, 4.0]
+        prefix = "dev_trend4h"
+    elif mode == "perp_1d":
+        central_n, central_tr = 20, 3.0
+        grid_ns, grid_trails = [15, 20, 30], [2.5, 3.0, 3.5]
+        prefix = "dev_trend1d_perp"
+    else:
+        central_n, central_tr = 20, 3.0
+        grid_ns, grid_trails = [15, 20, 30], [2.5, 3.0, 3.5]
+        prefix = "dev_trend1d_spot"
 
-    # 1. Central Scenario (N=60, trail_atr=3.5)
-    central_id = "dev_trend4h_n60_t35"
-    central_cfg = BacktestConfig(donchian_n=60, trail_atr=3.5)
+    central_id = f"{prefix}_n{central_n}_t{int(round(central_tr * 10))}"
+    central_cfg = _make_mode_config(mode, central_n, central_tr)
     fills_c, eq_c = run_portfolio_backtest(
-        candles, funding, d0, d1, central_cfg, run_id=central_id, unlock_oos=args.unlock_oos
+        candles, funding, d0, d1, central_cfg, run_id=central_id, unlock_oos=unlock_oos
     )
     save_backtest_results(central_id, data_dir, fills_c, eq_c)
-    central_rep = evaluate_run_duckdb(central_id, data_dir, n_trials=n_trials, initial_equity=central_cfg.initial_equity)
+    central_rep = evaluate_run_duckdb(
+        central_id, data_dir, n_trials=n_trials, initial_equity=central_cfg.initial_equity, bars_per_year=bars_per_year
+    )
 
-    # 2. 3x3 Neighborhood Robustness Matrix: N in {48, 60, 72} x trail_atr in {3.0, 3.5, 4.0}
-    grid_ns = [48, 60, 72]
-    grid_trails = [3.0, 3.5, 4.0]
     matrix: List[Dict[str, Any]] = []
     positive_cells = 0
-
     for n_val in grid_ns:
         for tr_val in grid_trails:
-            rid = f"dev_trend4h_n{n_val}_t{int(round(tr_val * 10))}"
+            rid = f"{prefix}_n{n_val}_t{int(round(tr_val * 10))}"
             if rid == central_id:
                 rep = central_rep
             else:
-                cfg = BacktestConfig(donchian_n=n_val, trail_atr=tr_val)
+                cfg = _make_mode_config(mode, n_val, tr_val)
                 f_df, e_df = run_portfolio_backtest(
-                    candles, funding, d0, d1, cfg, run_id=rid, unlock_oos=args.unlock_oos
+                    candles, funding, d0, d1, cfg, run_id=rid, unlock_oos=unlock_oos
                 )
                 save_backtest_results(rid, data_dir, f_df, e_df)
-                rep = evaluate_run_duckdb(rid, data_dir, n_trials=n_trials, initial_equity=cfg.initial_equity)
+                rep = evaluate_run_duckdb(
+                    rid, data_dir, n_trials=n_trials, initial_equity=cfg.initial_equity, bars_per_year=bars_per_year
+                )
 
             is_pos = rep["net_pnl_mtm_usd"] > 0.0
             if is_pos:
@@ -327,7 +380,6 @@ def main() -> int:
                 }
             )
 
-    # 3. Hard Gate Evaluation
     cond1 = (central_rep["net_pnl_mtm_usd"] > 0.0) and (central_rep["profit_factor_net"] >= 1.25)
     cond2 = (central_rep["positive_periods_count"] >= 3) and (central_rep["concentration_test"]["ex_best_1_net_pnl"] > 0.0)
     cond3 = central_rep["max_drawdown_pct"] <= 25.0
@@ -341,15 +393,47 @@ def main() -> int:
         "PASSED": bool(cond1 and cond2 and cond3 and cond4),
     }
 
-    full_output = {
+    return {
+        "mode": mode,
         "central_report": central_rep,
         "neighborhood_3x3": matrix,
         "hard_gate": hard_gate,
     }
-    out_file = data_dir / "models" / "trend4h_dev_report.json"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Trend Following Report + 3x3 Neighborhood Robustness Matrix (4H & 1D)")
+    parser.add_argument("--mode", choices=["4h", "perp_1d", "spot_1d_long_only", "compare_1d"], default="compare_1d")
+    parser.add_argument("--symbols", default=",".join(DEFAULT_BASKET))
+    parser.add_argument("--start-date", default="2022-01-01")
+    parser.add_argument("--end-date", default="2025-06-30")
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--unlock-oos", action="store_true")
+    parser.add_argument("--no-increment-trials", action="store_true")
+    args = parser.parse_args()
+
+    d0 = dt.date.fromisoformat(args.start_date)
+    d1 = dt.date.fromisoformat(args.end_date)
+    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    data_dir = Path(args.data_dir)
+    tc_path = data_dir / "models" / "trials_counter.json"
+    n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
+
+    modes_to_run = ["perp_1d", "spot_1d_long_only"] if args.mode == "compare_1d" else [args.mode]
+    outputs: Dict[str, Any] = {}
+
+    for m in modes_to_run:
+        if not args.no_increment_trials:
+            n_trials += 1
+            tc_path.parent.mkdir(parents=True, exist_ok=True)
+            tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
+        outputs[m] = run_mode_suite(m, symbols, d0, d1, data_dir, n_trials=n_trials, unlock_oos=args.unlock_oos)
+
+    out_name = "trend1d_compare_dev_report.json" if args.mode == "compare_1d" else f"trend_{args.mode}_dev_report.json"
+    out_file = data_dir / "models" / out_name
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(full_output, indent=2) + "\n")
-    print(json.dumps(full_output, indent=2))
+    out_file.write_text(json.dumps(outputs, indent=2) + "\n")
+    print(json.dumps(outputs, indent=2))
     return 0
 
 

@@ -15,8 +15,10 @@ import pytest
 import polars as pl
 
 from trend_portfolio_backtester import (
+    DAY_NS,
     FOUR_HOURS_NS,
     BacktestConfig,
+    resample_4h_to_1d,
     run_portfolio_backtest,
 )
 
@@ -296,3 +298,218 @@ def test_oos_vault_guard():
             run_id="t5_oos_guard",
             unlock_oos=False,
         )
+
+
+def _make_daily_candles(
+    start_dt: dt.datetime,
+    bars: list[tuple[float, float, float, float, float]],
+) -> pl.DataFrame:
+    t0 = int(start_dt.timestamp() * 1e9)
+    rows = []
+    for i, (o, h, l, c, vq) in enumerate(bars):
+        ts_o = t0 + i * DAY_NS
+        rows.append((ts_o, ts_o + DAY_NS, float(o), float(h), float(l), float(c), 1.0, float(vq)))
+    return pl.DataFrame(
+        rows,
+        schema={
+            "ts_open_ns": pl.Int64,
+            "ts_close_ns": pl.Int64,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "vol_base": pl.Float64,
+            "vol_quote": pl.Float64,
+        },
+        orient="row",
+    )
+
+
+def test_resample_4h_to_1d_causal_and_complete():
+    """
+    Validates exact OHLCV aggregation from 4H to 1D and strict discarding of incomplete days (< 6 bars).
+    """
+    start_dt = dt.datetime(2023, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+    # Day 1: 6 complete 4H bars; Day 2: only 4 4H bars (incomplete -> must be discarded)
+    bars_4h = [
+        (100, 105, 98, 102, 10_000_000.0),
+        (102, 110, 101, 108, 12_000_000.0),
+        (108, 109, 95, 97, 8_000_000.0),
+        (97, 103, 96, 101, 9_000_000.0),
+        (101, 106, 100, 104, 11_000_000.0),
+        (104, 107, 103, 106, 15_000_000.0),
+        # Day 2 (only 4 bars -> incomplete)
+        (106, 120, 105, 115, 10_000_000.0),
+        (115, 118, 110, 112, 10_000_000.0),
+        (112, 114, 111, 113, 10_000_000.0),
+        (113, 116, 112, 115, 10_000_000.0),
+    ]
+    df_4h = _make_candles(start_dt, bars_4h)
+    df_1d = resample_4h_to_1d(df_4h)
+
+    assert df_1d.height == 1
+    assert df_1d["open"][0] == pytest.approx(100.0)
+    assert df_1d["high"][0] == pytest.approx(110.0)
+    assert df_1d["low"][0] == pytest.approx(95.0)
+    assert df_1d["close"][0] == pytest.approx(106.0)
+    assert df_1d["vol_quote"][0] == pytest.approx(65_000_000.0)
+    assert df_1d["ts_close_ns"][0] - df_1d["ts_open_ns"][0] == DAY_NS
+
+
+def test_spot_long_only_constraints():
+    """
+    Validates spot_1d_long_only constraints:
+      - Zero Short entries even on strong breakdown
+      - Funding = $0.00 even if funding dataframe has large rates
+      - Spot Taker fee = 10 bps per side (0.0010)
+      - Gross leverage <= 1.0x across all bars even with 5 simultaneous Long signals
+    """
+    cfg = BacktestConfig(
+        timeframe="1D",
+        donchian_n=5,
+        ema_len=5,
+        atr_len=3,
+        init_stop_atr=2.0,
+        trail_atr=3.0,
+        liquidity_lookback_bars=5,
+        min_daily_vol_usd=50_000_000.0,
+        max_asset_weight=0.35,
+        max_gross_leverage=1.0,
+        taker_fee_rate=0.0010,
+        entry_slippage_rate=0.0,
+        exit_slippage_rate=0.0,
+        allow_short=False,
+        enable_funding=False,
+    )
+    start_dt = dt.datetime(2023, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+    t0 = int(start_dt.timestamp() * 1e9)
+
+    # Strong breakdown on SHORT_COIN -> must produce ZERO entries
+    short_bars = [
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 100, 80, 82, 60_000_000.0),
+        (81, 82, 79, 80, 60_000_000.0),
+    ]
+    # Strong breakout on 5 LONG coins simultaneously (each wants 35% -> 5*35% = 175%, must be capped at <= 1.0x!)
+    long_bars = [
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 110, 100, 109, 60_000_000.0),
+        (110, 110, 110, 110, 60_000_000.0),
+    ]
+    # Huge funding rate on day 6 -> must be ignored because enable_funding=False
+    huge_funding = pl.DataFrame(
+        {"ts_funding_ns": [t0 + 6 * DAY_NS + 8 * 3600 * 1_000_000_000], "funding_rate": [0.10]},
+        schema={"ts_funding_ns": pl.Int64, "funding_rate": pl.Float64},
+    )
+
+    candles = {"SHORT-USDT-SWAP": _make_daily_candles(start_dt, short_bars)}
+    funding = {"SHORT-USDT-SWAP": huge_funding}
+    for i in range(5):
+        s = f"LONG{i}-USDT-SWAP"
+        candles[s] = _make_daily_candles(start_dt, long_bars)
+        funding[s] = huge_funding
+
+    fills, eq = run_portfolio_backtest(
+        candles, funding, dt.date(2023, 1, 1), dt.date(2023, 1, 10), cfg, run_id="t6_spot"
+    )
+    entries = fills.filter(pl.col("event") == "ENTRY")
+    assert entries.height > 0
+    # Zero Short entries
+    assert entries.filter(pl.col("side") == -1).height == 0
+    assert entries.filter(pl.col("symbol") == "SHORT-USDT-SWAP").height == 0
+    # Exact 10 bps fee per side
+    for notional, fee in zip(entries["notional"].to_list(), entries["fee_usd"].to_list()):
+        assert fee == pytest.approx(notional * 0.0010)
+    # Gross leverage strictly <= 1.0x (allowing tiny floating/fee equity shift)
+    assert float(eq["gross_leverage"].max()) <= 1.002
+    # Zero funding deducted: final equity == initial_equity - total entry fees (since day 6 stayed flat at 110)
+    total_fees = float(entries["fee_usd"].sum())
+    assert float(eq["total_equity"][-1]) == pytest.approx(cfg.initial_equity - total_fees, abs=1e-4)
+
+
+def test_daily_funding_aggregation_perp():
+    """
+    Validates that in perp_1d mode, all 3 UTC 8H funding settlements (00:00, 08:00, 16:00 UTC)
+    within the day are summed and applied with the correct sign (-side * notional * sum_rates).
+    """
+    cfg = BacktestConfig(
+        timeframe="1D",
+        donchian_n=5,
+        ema_len=5,
+        atr_len=3,
+        init_stop_atr=2.0,
+        trail_atr=3.0,
+        liquidity_lookback_bars=5,
+        min_daily_vol_usd=50_000_000.0,
+        taker_fee_rate=0.0,
+        entry_slippage_rate=0.0,
+        exit_slippage_rate=0.0,
+        allow_short=True,
+        enable_funding=True,
+    )
+    start_dt = dt.datetime(2023, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+    t0 = int(start_dt.timestamp() * 1e9)
+    day6_start = t0 + 6 * DAY_NS
+    # 3 funding settlements on Day 6: 00:00 (+0.001), 08:00 (+0.002), 16:00 (+0.003) => sum = +0.006
+    f_df = pl.DataFrame(
+        {
+            "ts_funding_ns": [
+                day6_start,
+                day6_start + 8 * 3600 * 1_000_000_000,
+                day6_start + 16 * 3600 * 1_000_000_000,
+            ],
+            "funding_rate": [0.001, 0.002, 0.003],
+        },
+        schema={"ts_funding_ns": pl.Int64, "funding_rate": pl.Float64},
+    )
+
+    long_bars = [
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 110, 100, 109, 60_000_000.0),
+        (110, 110, 110, 110, 60_000_000.0),  # Day 6 flat @ 110
+    ]
+    fills_l, eq_l = run_portfolio_backtest(
+        {"BTC-USDT-SWAP": _make_daily_candles(start_dt, long_bars)},
+        {"BTC-USDT-SWAP": f_df},
+        dt.date(2023, 1, 1),
+        dt.date(2023, 1, 10),
+        cfg,
+        run_id="t7_daily_fund_long",
+    )
+    notional_l = float(fills_l["notional"][0])
+    expected_eq_l = cfg.initial_equity - notional_l * 0.006
+    assert float(eq_l["total_equity"][-1]) == pytest.approx(expected_eq_l, abs=1e-4)
+
+    short_bars = [
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 101, 99, 100, 60_000_000.0),
+        (100, 100, 90, 91, 60_000_000.0),
+        (90, 90, 90, 90, 60_000_000.0),  # Day 6 flat @ 90
+    ]
+    fills_s, eq_s = run_portfolio_backtest(
+        {"BTC-USDT-SWAP": _make_daily_candles(start_dt, short_bars)},
+        {"BTC-USDT-SWAP": f_df},
+        dt.date(2023, 1, 1),
+        dt.date(2023, 1, 10),
+        cfg,
+        run_id="t7_daily_fund_short",
+    )
+    notional_s = float(fills_s["notional"][0])
+    expected_eq_s = cfg.initial_equity + notional_s * 0.006
+    assert float(eq_s["total_equity"][-1]) == pytest.approx(expected_eq_s, abs=1e-4)
+

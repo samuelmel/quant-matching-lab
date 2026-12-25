@@ -37,10 +37,12 @@ DEFAULT_BASKET = [
 
 OOS_LOCK_DATE = dt.date(2025, 7, 1)
 FOUR_HOURS_NS = 4 * 3600 * 1_000_000_000
+DAY_NS = 24 * 3600 * 1_000_000_000
 
 
 @dataclass(frozen=True)
 class BacktestConfig:
+    timeframe: str = "4H"               # "4H" or "1D"
     donchian_n: int = 60
     ema_len: int = 200
     atr_len: int = 20
@@ -52,10 +54,44 @@ class BacktestConfig:
     max_gross_leverage: float = 2.0
     max_portfolio_heat_pct: float = 0.04
     min_daily_vol_usd: float = 50_000_000.0
-    liquidity_lookback_bars: int = 180  # 30 days * 6 bars/day
-    taker_fee_rate: float = 0.0005      # 5 bps
+    liquidity_lookback_bars: int = 180  # 180 for 4H (30d), 30 for 1D (30d)
+    taker_fee_rate: float = 0.0005      # 5 bps Perp VIP 0, 10 bps Spot VIP 0
     entry_slippage_rate: float = 0.0005 # 5 bps
     exit_slippage_rate: float = 0.0010  # 10 bps
+    allow_short: bool = True
+    enable_funding: bool = True
+
+
+def resample_4h_to_1d(df_4h: pl.DataFrame) -> pl.DataFrame:
+    """
+    Causally resamples 4H UTC candles into 1D UTC candles (00:00..23:59:59 UTC).
+    Discards any incomplete day with fewer than 6 4H bars to avoid truncated daily candles.
+    """
+    if df_4h.height == 0:
+        return df_4h
+    df = df_4h.sort("ts_open_ns").with_columns(
+        ((pl.col("ts_open_ns") // DAY_NS) * DAY_NS).alias("day_open_ns")
+    )
+    daily = (
+        df.group_by("day_open_ns", maintain_order=True)
+        .agg(
+            pl.col("open").first().alias("open"),
+            pl.col("high").max().alias("high"),
+            pl.col("low").min().alias("low"),
+            pl.col("close").last().alias("close"),
+            pl.col("vol_base").sum().alias("vol_base"),
+            pl.col("vol_quote").sum().alias("vol_quote"),
+            pl.len().alias("_cnt"),
+        )
+        .filter(pl.col("_cnt") == 6)
+        .with_columns(
+            pl.col("day_open_ns").cast(pl.Int64).alias("ts_open_ns"),
+            (pl.col("day_open_ns") + DAY_NS).cast(pl.Int64).alias("ts_close_ns"),
+        )
+        .select(["ts_open_ns", "ts_close_ns", "open", "high", "low", "close", "vol_base", "vol_quote"])
+        .sort("ts_open_ns")
+    )
+    return daily
 
 
 @dataclass
@@ -85,7 +121,7 @@ class PendingSignal:
 def compute_indicators_for_asset(df: pl.DataFrame, cfg: BacktestConfig) -> Dict[str, np.ndarray]:
     """
     Computes strictly causal per-asset indicators using ONLY bars <= t:
-      - liq_30d[t]: mean of (vol_quote * 6) over [t - 180 .. t - 1]
+      - liq_30d[t]: mean daily volume over strictly past lookback bars [t - L .. t - 1]
       - donchian_high[t]: max(high) over [t - N .. t - 1]
       - donchian_low[t]: min(low) over [t - N .. t - 1]
       - ema[t]: EMA(close, ema_len) up to t (NaN for t < ema_len - 1)
@@ -100,11 +136,12 @@ def compute_indicators_for_asset(df: pl.DataFrame, cfg: BacktestConfig) -> Dict[
     c = df["close"].to_numpy().astype(np.float64)
     vq = df["vol_quote"].to_numpy().astype(np.float64)
 
-    # Strictly past 30d daily volume (t-180 .. t-1)
+    # Strictly past 30d daily volume (t-L .. t-1)
     liq = np.full(n, np.nan, dtype=np.float64)
     L = cfg.liquidity_lookback_bars
+    liq_mult = 1.0 if cfg.timeframe.upper() == "1D" else 6.0
     if n > L:
-        csum = np.concatenate(([0.0], np.cumsum(vq * 6.0)))
+        csum = np.concatenate(([0.0], np.cumsum(vq * liq_mult)))
         liq[L:] = (csum[L:n] - csum[0 : n - L]) / float(L)
 
     # Strictly past Donchian N (t-N .. t-1)
@@ -175,6 +212,7 @@ def run_portfolio_backtest(
             f"OOS VAULT GUARD: end_date={end_date} >= {OOS_LOCK_DATE}. Pass --unlock-oos explicitly only when authorized."
         )
 
+    bar_duration_ns = DAY_NS if cfg.timeframe.upper() == "1D" else FOUR_HOURS_NS
     eval_start_ns = int(dt.datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=dt.timezone.utc).timestamp() * 1e9)
     eval_end_excl_ns = int(
         (dt.datetime(end_date.year, end_date.month, end_date.day, 0, 0, 0, tzinfo=dt.timezone.utc) + dt.timedelta(days=1)).timestamp() * 1e9
@@ -200,12 +238,19 @@ def run_portfolio_backtest(
                 all_ts_set.add(t_int)
         ts_to_idx[sym] = idx_lookup
 
-        fdf = funding_by_symbol.get(sym)
         fmap: Dict[int, float] = {}
-        if fdf is not None and fdf.height > 0:
-            fdf_filt = fdf.filter(pl.col("ts_funding_ns") <= eval_end_excl_ns)
-            for t_f, rate in zip(fdf_filt["ts_funding_ns"].to_list(), fdf_filt["funding_rate"].to_list()):
-                fmap[int(t_f)] = float(rate)
+        if cfg.enable_funding:
+            fdf = funding_by_symbol.get(sym)
+            if fdf is not None and fdf.height > 0:
+                fdf_filt = fdf.filter(pl.col("ts_funding_ns") <= eval_end_excl_ns)
+                if cfg.timeframe.upper() == "1D":
+                    # Aggregate all 3 UTC 8H settlements (00:00, 08:00, 16:00 UTC) into that UTC day's close
+                    for t_f, rate in zip(fdf_filt["ts_funding_ns"].to_list(), fdf_filt["funding_rate"].to_list()):
+                        day_close_ns = ((int(t_f) // DAY_NS) + 1) * DAY_NS
+                        fmap[day_close_ns] = fmap.get(day_close_ns, 0.0) + float(rate)
+                else:
+                    for t_f, rate in zip(fdf_filt["ts_funding_ns"].to_list(), fdf_filt["funding_rate"].to_list()):
+                        fmap[int(t_f)] = float(rate)
         funding_map[sym] = fmap
 
     timeline = sorted(all_ts_set)
@@ -233,7 +278,7 @@ def run_portfolio_backtest(
                     pending_signals.append(sig)
 
     for ts_open in timeline:
-        ts_close = ts_open + FOUR_HOURS_NS
+        ts_close = ts_open + bar_duration_ns
 
         # Update open-of-bar reference prices for MTM equity at bar open
         open_prices: Dict[str, float] = {}
@@ -282,7 +327,7 @@ def run_portfolio_backtest(
                 # Cap 1: max 35% of current_equity per asset
                 notional = min(target_notional, cfg.max_asset_weight * current_equity)
 
-                # Cap 2: max 2.0x gross leverage across portfolio
+                # Cap 2: max gross leverage across portfolio (2.0x Perp, 1.0x Spot)
                 current_gross = sum(p.qty * open_prices[s] for s, p in open_positions.items())
                 avail_gross = max(0.0, cfg.max_gross_leverage * current_equity - current_gross)
                 notional = min(notional, avail_gross)
@@ -346,7 +391,7 @@ def run_portfolio_backtest(
             pending_signals.clear()
 
         # ------------------------------------------------------------------
-        # Step B: Worst-case intrabar Stop/Trailing check + 8H Funding
+        # Step B: Worst-case intrabar Stop/Trailing check + 8H/Daily Funding
         # ------------------------------------------------------------------
         closed_symbols: List[str] = []
         for sym, pos in open_positions.items():
@@ -414,14 +459,15 @@ def run_portfolio_backtest(
                 closed_symbols.append(sym)
                 continue
 
-            # 2. Position survived bar T: apply 8H funding settlement at ts_close if crossed
-            f_rate = funding_map[sym].get(ts_close)
-            if f_rate is not None and f_rate != 0.0:
-                mark_notional = pos.qty * bar_c
-                # funding_rate > 0 => Long pays (-), Short receives (+)
-                cashflow = -pos.side * mark_notional * f_rate
-                realized_equity += cashflow
-                pos.funding_accrued_usd += cashflow
+            # 2. Position survived bar T: apply funding settlement at ts_close if enabled
+            if cfg.enable_funding:
+                f_rate = funding_map[sym].get(ts_close)
+                if f_rate is not None and f_rate != 0.0:
+                    mark_notional = pos.qty * bar_c
+                    # funding_rate > 0 => Long pays (-), Short receives (+)
+                    cashflow = -pos.side * mark_notional * f_rate
+                    realized_equity += cashflow
+                    pos.funding_accrued_usd += cashflow
 
             # 3. Update highest_high / lowest_low and move Chandelier trailing stop strictly in favor
             if pos.side == 1:
@@ -550,7 +596,7 @@ def _evaluate_signal_at_bar(sym: str, ind: Dict[str, np.ndarray], idx: int, cfg:
         dist = (c_v - dn_h) / dn_h if dn_h > 0.0 else 0.0
         return PendingSignal(symbol=sym, side=1, atr_signal=float(atr_v), breakout_dist_pct=float(dist))
 
-    if c_v < dn_l and c_v < ema_v:
+    if cfg.allow_short and c_v < dn_l and c_v < ema_v:
         dist = (dn_l - c_v) / dn_l if dn_l > 0.0 else 0.0
         return PendingSignal(symbol=sym, side=-1, atr_signal=float(atr_v), breakout_dist_pct=float(dist))
 
@@ -560,6 +606,7 @@ def _evaluate_signal_at_bar(sym: str, ind: Dict[str, np.ndarray], idx: int, cfg:
 def load_basket_data(
     symbols: List[str],
     data_dir: Path,
+    timeframe: str = "4H",
 ) -> Tuple[Dict[str, pl.DataFrame], Dict[str, pl.DataFrame]]:
     candles: Dict[str, pl.DataFrame] = {}
     funding: Dict[str, pl.DataFrame] = {}
@@ -567,7 +614,8 @@ def load_basket_data(
         c_path = data_dir / "raw" / "candles_4h" / f"symbol={sym}" / "candles_4h.parquet"
         f_path = data_dir / "raw" / "funding_8h" / f"symbol={sym}" / "funding_8h.parquet"
         if c_path.exists():
-            candles[sym] = pl.read_parquet(c_path)
+            df_c = pl.read_parquet(c_path)
+            candles[sym] = resample_4h_to_1d(df_c) if timeframe.upper() == "1D" else df_c
         if f_path.exists():
             funding[sym] = pl.read_parquet(f_path)
     return candles, funding
