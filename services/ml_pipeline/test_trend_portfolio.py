@@ -513,3 +513,50 @@ def test_daily_funding_aggregation_perp():
     expected_eq_s = cfg.initial_equity + notional_s * 0.006
     assert float(eq_s["total_equity"][-1]) == pytest.approx(expected_eq_s, abs=1e-4)
 
+
+def test_plateau_center_rule_and_buy_and_hold_benchmarks():
+    """
+    Validates:
+      1. Deterministic plateau center selection rule (select_plateau_center)
+      2. Buy & Hold BTC and Equal-Weight basket benchmarks with 10 bps Spot entry fee
+    """
+    from trend_report import compute_buy_and_hold_benchmarks, select_plateau_center
+
+    # Plateau center deterministic rules
+    assert select_plateau_center([3.5, 4.0]) is None            # < 3 approved -> REJECTED
+    assert select_plateau_center([3.5, 4.0, 4.5, 5.0]) == 4.0   # 4/4 -> conservative interior 4.0
+    assert select_plateau_center([3.5, 4.0, 4.5]) == 4.0        # {3.5, 4.0, 4.5} -> 4.0
+    assert select_plateau_center([4.0, 4.5, 5.0]) == 4.5        # {4.0, 4.5, 5.0} -> 4.5
+    assert select_plateau_center([3.5, 4.5, 5.0]) == 4.5        # other 3 -> median (4.5)
+    assert select_plateau_center([3.5, 4.0, 5.0]) == 4.0        # other 3 -> median (4.0)
+
+    # Buy & Hold benchmarks: 2 assets (BTC doubles 100 -> 200; ETH drops 100 -> 50)
+    # Initial $10,000 minus 10 bps entry fee = $9,990 invested:
+    #   BTC B&H: $9,990 * (200/100) = $19,980.00 (+99.80%)
+    #   Equal-weight 2-coin basket: $4,995 * 2 + $4,995 * 0.5 = $9,990 + $2,497.50 = $12,487.50 (+24.875%)
+    start_dt = dt.datetime(2025, 7, 1, 0, 0, tzinfo=dt.timezone.utc)
+    btc_bars = [
+        (100, 120, 95, 110, 100_000_000.0),
+        (110, 150, 105, 150, 100_000_000.0),
+        (150, 210, 140, 200, 100_000_000.0),
+    ]
+    eth_bars = [
+        (100, 105, 85, 90, 100_000_000.0),
+        (90, 95, 65, 70, 100_000_000.0),
+        (70, 75, 45, 50, 100_000_000.0),
+    ]
+    candles_1d = {
+        "BTC-USDT-SWAP": _make_daily_candles(start_dt, btc_bars),
+        "ETH-USDT-SWAP": _make_daily_candles(start_dt, eth_bars),
+    }
+    bm = compute_buy_and_hold_benchmarks(
+        candles_1d, dt.date(2025, 7, 1), dt.date(2025, 7, 3), initial_equity=10_000.0, spot_fee_rate=0.0010
+    )
+    assert bm["buy_and_hold_btc"]["final_equity_usd"] == pytest.approx(19_980.0, abs=1e-2)
+    assert bm["buy_and_hold_btc"]["total_return_pct"] == pytest.approx(99.80, abs=1e-2)
+    assert bm["buy_and_hold_btc"]["avg_exposure_pct"] == 100.0
+    assert bm["buy_and_hold_equal_weight_8"]["final_equity_usd"] == pytest.approx(12_487.50, abs=1e-2)
+    assert bm["buy_and_hold_equal_weight_8"]["total_return_pct"] == pytest.approx(24.88, abs=1e-2)
+    assert bm["buy_and_hold_equal_weight_8"]["avg_exposure_pct"] == 100.0
+
+

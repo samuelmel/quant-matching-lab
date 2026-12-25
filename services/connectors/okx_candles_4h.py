@@ -264,29 +264,43 @@ def collect_symbol(
     data_dir: Path,
     force: bool = False,
     force_funding: bool = False,
+    append_candles_only: bool = False,
 ) -> Dict[str, Any]:
     c_dir = data_dir / "raw" / "candles_4h" / f"symbol={inst_id}"
     c_file = c_dir / "candles_4h.parquet"
     f_dir = data_dir / "raw" / "funding_8h" / f"symbol={inst_id}"
     f_file = f_dir / "funding_8h.parquet"
 
-    if c_file.exists() and not force:
-        candles_df = pl.read_parquet(c_file)
-    else:
-        candles_df = fetch_candles_4h(inst_id, start_ms, end_exclusive_ms)
+    if append_candles_only:
+        new_df = fetch_candles_4h(inst_id, start_ms, end_exclusive_ms)
+        if c_file.exists():
+            old_df = pl.read_parquet(c_file)
+            candles_df = pl.concat([old_df, new_df], how="vertical").unique(subset=["ts_open_ns"], keep="last").sort("ts_open_ns")
+        else:
+            candles_df = new_df
         c_dir.mkdir(parents=True, exist_ok=True)
         tmp = c_file.with_suffix(".parquet.tmp")
         candles_df.write_parquet(tmp, compression="zstd")
         os.replace(tmp, c_file)
-
-    if f_file.exists() and not force and not force_funding:
-        funding_df = pl.read_parquet(f_file)
+        funding_df = pl.read_parquet(f_file) if f_file.exists() else pl.DataFrame(schema={"ts_funding_ns": pl.Int64, "funding_rate": pl.Float64})
     else:
-        funding_df = fetch_funding_8h(inst_id, start_ms, end_exclusive_ms)
-        f_dir.mkdir(parents=True, exist_ok=True)
-        tmp = f_file.with_suffix(".parquet.tmp")
-        funding_df.write_parquet(tmp, compression="zstd")
-        os.replace(tmp, f_file)
+        if c_file.exists() and not force:
+            candles_df = pl.read_parquet(c_file)
+        else:
+            candles_df = fetch_candles_4h(inst_id, start_ms, end_exclusive_ms)
+            c_dir.mkdir(parents=True, exist_ok=True)
+            tmp = c_file.with_suffix(".parquet.tmp")
+            candles_df.write_parquet(tmp, compression="zstd")
+            os.replace(tmp, c_file)
+
+        if f_file.exists() and not force and not force_funding:
+            funding_df = pl.read_parquet(f_file)
+        else:
+            funding_df = fetch_funding_8h(inst_id, start_ms, end_exclusive_ms)
+            f_dir.mkdir(parents=True, exist_ok=True)
+            tmp = f_file.with_suffix(".parquet.tmp")
+            funding_df.write_parquet(tmp, compression="zstd")
+            os.replace(tmp, f_file)
 
     info = validate_and_report_symbol(inst_id, candles_df, funding_df, start_ms)
     print(
@@ -307,6 +321,7 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--force-funding", action="store_true")
+    parser.add_argument("--append-candles-only", action="store_true")
     parser.add_argument("--unlock-oos", action="store_true", help="Required to download dates >= 2025-07-01")
     args = parser.parse_args()
 
@@ -326,7 +341,16 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = [
-            ex.submit(collect_symbol, sym, start_ms, end_exclusive_ms, data_dir, args.force, args.force_funding)
+            ex.submit(
+                collect_symbol,
+                sym,
+                start_ms,
+                end_exclusive_ms,
+                data_dir,
+                args.force,
+                args.force_funding,
+                args.append_candles_only,
+            )
             for sym in symbols
         ]
         results = [f.result() for f in futs]

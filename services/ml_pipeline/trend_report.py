@@ -98,6 +98,7 @@ def evaluate_run_duckdb(
     n_trials: int,
     initial_equity: float = 10_000.0,
     bars_per_year: float = BARS_PER_YEAR_4H,
+    periods: List[tuple] | None = None,
 ) -> Dict[str, Any]:
     res_dir = data_dir / "results" / f"run_id={run_id}"
     fills_path = res_dir / "fills.parquet"
@@ -149,6 +150,7 @@ def evaluate_run_duckdb(
     cagr_pct = ((final_eq / initial_equity) ** (1.0 / years) - 1.0) * 100.0 if final_eq > 0 else -100.0
     max_dd_pct = float(dd_arr.max()) if len(dd_arr) > 0 else 0.0
     calmar = (cagr_pct / max_dd_pct) if max_dd_pct > 0 else 0.0
+    avg_exposure_pct = float(lev_arr.mean() * 100.0) if len(lev_arr) > 0 else 0.0
 
     net_trades = np.array([r[4] for r in closed], dtype=np.float64)
     n_trades = len(closed)
@@ -162,6 +164,9 @@ def evaluate_run_duckdb(
 
     # Concentration test (remove best 1 and top 3 trades)
     sorted_net = np.sort(net_trades)
+    best_1_val = float(sorted_net[-1]) if n_trades >= 1 else 0.0
+    total_net_closed = float(net_trades.sum()) if n_trades >= 1 else 0.0
+    best_trade_share_pct = (100.0 * best_1_val / total_net_closed) if total_net_closed > 0 else 0.0
     ex1 = sorted_net[:-1] if n_trades >= 2 else np.array([], dtype=np.float64)
     ex3 = sorted_net[:-3] if n_trades >= 4 else np.array([], dtype=np.float64)
     conc_ex1_net = float(ex1.sum())
@@ -169,13 +174,13 @@ def evaluate_run_duckdb(
     conc_ex3_net = float(ex3.sum())
     conc_ex3_pf = calc_pf(ex3)
 
-    # Period breakdown: 2022, 2023, 2024, 2025-H1
-    periods = [
-        ("2022", dt.datetime(2022, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2023", dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2024", dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2025-H1", dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc)),
-    ]
+    if periods is None:
+        periods = [
+            ("2022", dt.datetime(2022, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2023", dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2024", dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2025-H1", dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc)),
+        ]
     annual_breakdown: Dict[str, Any] = {}
     positive_periods = 0
     for label, d_s, d_e in periods:
@@ -188,7 +193,6 @@ def evaluate_run_duckdb(
         p_net = float(p_net_arr.sum())
         p_pf = calc_pf(p_net_arr)
 
-        # Period MTM MaxDD
         mask = (eq_ts >= s_ns) & (eq_ts < e_ns)
         sub_eq = eq_val[mask]
         if len(sub_eq) >= 2:
@@ -229,6 +233,7 @@ def evaluate_run_duckdb(
         r[0]: {"trades": int(r[1]), "gross_pnl": float(r[2]), "net_funding": float(r[3]), "net_pnl": float(r[4])}
         for r in asset_rows
     }
+    positive_assets = sum(1 for v in per_asset.values() if v["net_pnl"] > 0.0)
 
     return {
         "run_id": run_id,
@@ -251,9 +256,12 @@ def evaluate_run_duckdb(
         "max_drawdown_pct": round(max_dd_pct, 2),
         "calmar_ratio": round(calmar, 4),
         "max_gross_leverage": round(float(lev_arr.max()), 3) if len(lev_arr) > 0 else 0.0,
+        "avg_exposure_pct": round(avg_exposure_pct, 2),
         "max_portfolio_heat_pct": round(float(heat_arr.max()), 3) if len(heat_arr) > 0 else 0.0,
         **dsr_stats,
         "concentration_test": {
+            "best_1_trade_usd": round(best_1_val, 2),
+            "best_trade_share_pct": round(best_trade_share_pct, 2),
             "ex_best_1_net_pnl": round(conc_ex1_net, 2),
             "ex_best_1_pf": round(conc_ex1_pf, 4),
             "ex_best_3_net_pnl": round(conc_ex3_net, 2),
@@ -261,6 +269,7 @@ def evaluate_run_duckdb(
         },
         "positive_periods_count": positive_periods,
         "annual_breakdown": annual_breakdown,
+        "positive_assets_count": positive_assets,
         "per_asset_breakdown": per_asset,
     }
 
@@ -401,12 +410,249 @@ def run_mode_suite(
     }
 
 
+def select_plateau_center(approved_trails: List[float]) -> float | None:
+    """
+    Deterministic plateau center selection rule (never picks an isolated edge):
+      - Fewer than 3 approved values -> None (REJECTED)
+      - {3.5, 4.0, 4.5, 5.0} (4/4) -> 4.0 (conservative interior center)
+      - {3.5, 4.0, 4.5} -> 4.0
+      - {4.0, 4.5, 5.0} -> 4.5
+      - Any other subset of 3 approved -> median of the 3 approved values
+    """
+    uniq = sorted({round(float(x), 4) for x in approved_trails})
+    if len(uniq) < 3:
+        return None
+    s = set(uniq)
+    if s == {3.5, 4.0, 4.5, 5.0}:
+        return 4.0
+    if s == {3.5, 4.0, 4.5}:
+        return 4.0
+    if s == {4.0, 4.5, 5.0}:
+        return 4.5
+    return uniq[len(uniq) // 2]
+
+
+def _benchmark_metrics_from_equity(
+    eq_series: np.ndarray,
+    ts_series: np.ndarray,
+    initial_equity: float,
+    bars_per_year: float = BARS_PER_YEAR_1D,
+) -> Dict[str, Any]:
+    final_eq = float(eq_series[-1])
+    total_ret_pct = (final_eq / initial_equity - 1.0) * 100.0
+    years = max(1e-6, (float(ts_series[-1] - ts_series[0]) / 1e9) / (365.25 * 86400.0)) if len(ts_series) >= 2 else 1.0
+    cagr_pct = ((final_eq / initial_equity) ** (1.0 / years) - 1.0) * 100.0 if final_eq > 0 else -100.0
+    peaks = np.maximum.accumulate(eq_series)
+    max_dd_pct = float(np.max(100.0 * (peaks - eq_series) / np.maximum(peaks, 1e-9)))
+    calmar = (cagr_pct / max_dd_pct) if max_dd_pct > 0 else 0.0
+
+    # Include day-0 return from initial_equity -> eq_series[0]
+    full_eq = np.concatenate(([initial_equity], eq_series))
+    rets = np.diff(full_eq) / np.maximum(full_eq[:-1], 1e-9)
+    mean_r = float(np.mean(rets))
+    std_r = float(np.std(rets, ddof=1)) if len(rets) >= 2 else 0.0
+    sharpe = (mean_r / std_r) * math.sqrt(bars_per_year) if std_r > 0 else 0.0
+    down = rets[rets < 0.0]
+    down_std = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 0.0
+    sortino = (mean_r / down_std) * math.sqrt(bars_per_year) if down_std > 0 else 0.0
+
+    return {
+        "final_equity_usd": round(final_eq, 2),
+        "net_pnl_mtm_usd": round(final_eq - initial_equity, 2),
+        "total_return_pct": round(total_ret_pct, 2),
+        "cagr_pct": round(cagr_pct, 2),
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "sharpe_annualized": round(sharpe, 4),
+        "sortino_annualized": round(sortino, 4),
+        "calmar_ratio": round(calmar, 4),
+        "avg_exposure_pct": 100.0,
+    }
+
+
+def compute_buy_and_hold_benchmarks(
+    candles_1d: Dict[str, Any],
+    start_date: dt.date,
+    end_date: dt.date,
+    initial_equity: float = 10_000.0,
+    spot_fee_rate: float = 0.0010,
+) -> Dict[str, Any]:
+    """
+    Computes passive Buy & Hold benchmarks over [start_date, end_date] on 1D candles,
+    deducting 10 bps Spot Taker fee on entry at start_date open (no rebalancing):
+      1. Buy & Hold BTC (100% BTC-USDT-SWAP)
+      2. Buy & Hold Equal-Weight Basket (12.5% per coin across all 8 coins)
+    """
+    s_ns = int(dt.datetime(start_date.year, start_date.month, start_date.day, tzinfo=dt.timezone.utc).timestamp() * 1e9)
+    e_excl_ns = int(
+        (dt.datetime(end_date.year, end_date.month, end_date.day, tzinfo=dt.timezone.utc) + dt.timedelta(days=1)).timestamp() * 1e9
+    )
+
+    symbols = sorted(candles_1d.keys())
+    all_ts_set = set()
+    sym_open0: Dict[str, float] = {}
+    sym_close_map: Dict[str, Dict[int, float]] = {}
+
+    for sym in symbols:
+        df = candles_1d[sym].filter((candles_1d[sym]["ts_open_ns"] >= s_ns) & (candles_1d[sym]["ts_open_ns"] < e_excl_ns)).sort("ts_open_ns")
+        if df.height == 0:
+            continue
+        sym_open0[sym] = float(df["open"][0])
+        cmap: Dict[int, float] = {}
+        for ts_c, cl in zip(df["ts_close_ns"].to_list(), df["close"].to_list()):
+            t_int = int(ts_c)
+            cmap[t_int] = float(cl)
+            all_ts_set.add(t_int)
+        sym_close_map[sym] = cmap
+
+    timeline = sorted(all_ts_set)
+    ts_arr = np.array(timeline, dtype=np.int64)
+    net_entry_capital = initial_equity * (1.0 - spot_fee_rate)
+
+    # 1. Buy & Hold BTC
+    btc_sym = "BTC-USDT-SWAP"
+    btc_qty = net_entry_capital / sym_open0[btc_sym]
+    last_btc = sym_open0[btc_sym]
+    btc_eq = np.empty(len(timeline), dtype=np.float64)
+    for i, t in enumerate(timeline):
+        last_btc = sym_close_map[btc_sym].get(t, last_btc)
+        btc_eq[i] = btc_qty * last_btc
+
+    # 2. Buy & Hold Equal-Weight Basket (all available symbols, 1/N each)
+    valid_syms = sorted(sym_open0.keys())
+    alloc_per_sym = net_entry_capital / float(len(valid_syms))
+    qtys = {s: alloc_per_sym / sym_open0[s] for s in valid_syms}
+    last_px = {s: sym_open0[s] for s in valid_syms}
+    basket_eq = np.empty(len(timeline), dtype=np.float64)
+    for i, t in enumerate(timeline):
+        tot = 0.0
+        for s in valid_syms:
+            last_px[s] = sym_close_map[s].get(t, last_px[s])
+            tot += qtys[s] * last_px[s]
+        basket_eq[i] = tot
+
+    return {
+        "buy_and_hold_btc": _benchmark_metrics_from_equity(btc_eq, ts_arr, initial_equity),
+        "buy_and_hold_equal_weight_8": _benchmark_metrics_from_equity(basket_eq, ts_arr, initial_equity),
+    }
+
+
+def run_plateau_dev(
+    symbols: List[str],
+    d0: dt.date,
+    d1: dt.date,
+    data_dir: Path,
+    tc_path: Path,
+    increment_trials: bool = True,
+) -> Dict[str, Any]:
+    candles, funding = load_basket_data(symbols, data_dir, timeframe="1D")
+    n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
+
+    trails = [3.5, 4.0, 4.5, 5.0]
+    runs: Dict[str, Any] = {}
+    approved_trails: List[float] = []
+
+    for tr in trails:
+        if increment_trials:
+            n_trials += 1
+            tc_path.parent.mkdir(parents=True, exist_ok=True)
+            tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
+
+        rid = f"dev_spot1d_n20_t{int(round(tr * 10))}"
+        cfg = _make_mode_config("spot_1d_long_only", donchian_n=20, trail_atr=tr)
+        f_df, e_df = run_portfolio_backtest(candles, funding, d0, d1, cfg, run_id=rid, unlock_oos=False)
+        save_backtest_results(rid, data_dir, f_df, e_df)
+        rep = evaluate_run_duckdb(rid, data_dir, n_trials=n_trials, initial_equity=cfg.initial_equity, bars_per_year=BARS_PER_YEAR_1D)
+
+        c1_pf = rep["profit_factor_net"] >= 1.50
+        c2_dd = rep["max_drawdown_pct"] <= 25.0
+        c3_ex1 = rep["concentration_test"]["ex_best_1_net_pnl"] > 0.0
+        c4_assets = rep["positive_assets_count"] >= 4
+        cell_passed = bool(c1_pf and c2_dd and c3_ex1 and c4_assets)
+        if cell_passed:
+            approved_trails.append(tr)
+
+        runs[f"trail_{tr:.1f}"] = {
+            "trail_atr": tr,
+            "report": rep,
+            "cell_gate": {
+                "cond1_pf_ge_1_50": c1_pf,
+                "cond2_max_dd_le_25_pct": c2_dd,
+                "cond3_ex_best_1_gt_0": c3_ex1,
+                "cond4_ge_4_of_8_assets_pos": c4_assets,
+                "PASSED": cell_passed,
+            },
+        }
+
+    frozen_trail = select_plateau_center(approved_trails)
+    return {
+        "plateau_trails_tested": trails,
+        "approved_trails": approved_trails,
+        "approved_count": len(approved_trails),
+        "plateau_PASSED": frozen_trail is not None,
+        "frozen_trail_atr": frozen_trail,
+        "runs": runs,
+    }
+
+
+def run_oos_single_shot(
+    symbols: List[str],
+    trail_atr: float,
+    data_dir: Path,
+    tc_path: Path,
+    unlock_oos: bool,
+    increment_trials: bool = True,
+) -> Dict[str, Any]:
+    if not unlock_oos:
+        raise ValueError("OOS VAULT GUARD: --unlock-oos is required for oos_spot_1d.")
+
+    warmup_start = dt.date(2025, 4, 1)
+    oos_start = dt.date(2025, 7, 1)
+    oos_end = dt.date(2026, 12, 23)
+    warmup_start_ns = int(dt.datetime(warmup_start.year, warmup_start.month, warmup_start.day, tzinfo=dt.timezone.utc).timestamp() * 1e9)
+
+    candles_all, funding = load_basket_data(symbols, data_dir, timeframe="1D")
+    # Strict causal warmup: only load 2025-04-01..2026-12-23 so 2025-07-01 starts 100% flat with $10,000
+    candles_oos = {s: df.filter(df["ts_open_ns"] >= warmup_start_ns) for s, df in candles_all.items()}
+
+    n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
+    if increment_trials:
+        n_trials += 1
+        tc_path.parent.mkdir(parents=True, exist_ok=True)
+        tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
+
+    rid = f"oos_spot1d_n20_t{int(round(trail_atr * 10))}"
+    cfg = _make_mode_config("spot_1d_long_only", donchian_n=20, trail_atr=trail_atr)
+    f_df, e_df = run_portfolio_backtest(candles_oos, funding, oos_start, oos_end, cfg, run_id=rid, unlock_oos=True)
+    save_backtest_results(rid, data_dir, f_df, e_df)
+
+    oos_periods = [
+        ("2025-H2", dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)),
+        ("2026-H1", dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)),
+        ("2026-H2", dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc)),
+    ]
+    oos_rep = evaluate_run_duckdb(
+        rid, data_dir, n_trials=n_trials, initial_equity=cfg.initial_equity, bars_per_year=BARS_PER_YEAR_1D, periods=oos_periods
+    )
+    benchmarks = compute_buy_and_hold_benchmarks(candles_oos, oos_start, oos_end, initial_equity=cfg.initial_equity, spot_fee_rate=0.0010)
+    return {
+        "frozen_trail_atr": trail_atr,
+        "oos_window": f"{oos_start}..{oos_end}",
+        "oos_report": oos_rep,
+        "benchmarks": benchmarks,
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Trend Following Report + 3x3 Neighborhood Robustness Matrix (4H & 1D)")
-    parser.add_argument("--mode", choices=["4h", "perp_1d", "spot_1d_long_only", "compare_1d"], default="compare_1d")
+    parser = argparse.ArgumentParser(description="Trend Following Report, Plateau Verification, and OOS vs Buy & Hold Benchmarks")
+    parser.add_argument(
+        "--mode",
+        choices=["4h", "perp_1d", "spot_1d_long_only", "compare_1d", "plateau_dev", "oos_spot_1d"],
+        default="plateau_dev",
+    )
     parser.add_argument("--symbols", default=",".join(DEFAULT_BASKET))
     parser.add_argument("--start-date", default="2022-01-01")
     parser.add_argument("--end-date", default="2025-06-30")
+    parser.add_argument("--trail-atr", type=float, default=4.0)
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--unlock-oos", action="store_true")
     parser.add_argument("--no-increment-trials", action="store_true")
@@ -417,8 +663,31 @@ def main() -> int:
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
     data_dir = Path(args.data_dir)
     tc_path = data_dir / "models" / "trials_counter.json"
-    n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
 
+    if args.mode == "plateau_dev":
+        out = run_plateau_dev(symbols, d0, d1, data_dir, tc_path, increment_trials=not args.no_increment_trials)
+        out_file = data_dir / "models" / "trend1d_plateau_dev_report.json"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(out, indent=2) + "\n")
+        print(json.dumps(out, indent=2))
+        return 0
+
+    if args.mode == "oos_spot_1d":
+        out = run_oos_single_shot(
+            symbols,
+            trail_atr=args.trail_atr,
+            data_dir=data_dir,
+            tc_path=tc_path,
+            unlock_oos=args.unlock_oos,
+            increment_trials=not args.no_increment_trials,
+        )
+        out_file = data_dir / "models" / "trend1d_oos_final_report.json"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(out, indent=2) + "\n")
+        print(json.dumps(out, indent=2))
+        return 0
+
+    n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
     modes_to_run = ["perp_1d", "spot_1d_long_only"] if args.mode == "compare_1d" else [args.mode]
     outputs: Dict[str, Any] = {}
 
