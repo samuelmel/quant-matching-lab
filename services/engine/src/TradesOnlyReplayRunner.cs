@@ -81,6 +81,322 @@ public sealed class TradesOnlyReplayRunner
         return orderSide == Side.Bid ? refTradePriceRaw + slipRaw : Math.Max(_cfg.TickSizeRaw, refTradePriceRaw - slipRaw);
     }
 
+    /// <summary>
+    /// Stateful continuous multi-day replay session. Keeps AccountingEngine, DeterministicRng,
+    /// open positions, barriers, pending orders, and barsHeld intact across midnight UTC / local day boundaries.
+    /// Resets ONLY daily_starting_equity and consecutive_stops_today on local trading day rollover.
+    /// </summary>
+    public sealed class ReplaySession
+    {
+        private readonly TradesOnlyReplayRunner _runner;
+        private readonly InstrumentConfig _cfg;
+        private readonly SimulationConfig _sim;
+        private readonly DollarBarsConfig _barCfg;
+        private readonly IMetaInferenceModel _metaModel;
+        private readonly IReadOnlyList<FundingPoint>? _fundingHistory;
+        private readonly DeterministicRng _rng;
+
+        public AccountingEngine Accounting { get; }
+        public int EventsProcessed { get; private set; }
+        public int SignalsEvaluated { get; private set; }
+
+        private ulong _nextOrderId = 1;
+        private PendingMakerOrder? _pendingEntry;
+        private PendingMakerOrder? _pendingTimeoutMaker;
+        private long _tpPriceRaw;
+        private long _slPriceRaw;
+        private int _barsHeld;
+        private int _consecutiveStops;
+        private long _cooldownUntilNs;
+        private bool _killSwitch;
+        private int _fundingIdx;
+        private bool _fundingInitialized;
+        private DateOnly? _currentLocalDay;
+        private long _lastTsNs;
+        private long _lastMarkPx;
+
+        public ReplaySession(
+            TradesOnlyReplayRunner runner,
+            IMetaInferenceModel metaModel,
+            string runId,
+            IReadOnlyList<FundingPoint>? fundingHistory = null)
+        {
+            _runner = runner;
+            _cfg = runner._cfg;
+            _sim = runner._sim;
+            _barCfg = runner._barCfg;
+            _metaModel = metaModel;
+            _fundingHistory = fundingHistory;
+            _rng = new DeterministicRng(_sim.PrngSeed);
+            Accounting = new AccountingEngine(_cfg, _sim, runId);
+        }
+
+        public void ProcessDay(IReadOnlyList<MarketEvent> trades, IReadOnlyList<DollarBarRecord> bars)
+        {
+            int tradesCount = trades.Count;
+            if (!_fundingInitialized && _fundingHistory != null && tradesCount > 0)
+            {
+                long firstTs = trades[0].TsExchangeNs;
+                while (_fundingIdx < _fundingHistory.Count && _fundingHistory[_fundingIdx].TsEffectiveNs < firstTs)
+                    _fundingIdx++;
+                _fundingInitialized = true;
+            }
+
+            int barIdx = 0;
+            for (int tIdx = 0; tIdx < tradesCount; tIdx++)
+            {
+                var tr = trades[tIdx];
+                if (tr.Priority != MarketEventKind.Trade) continue;
+                long nowNs = tr.TsExchangeNs;
+                long tradePx = tr.PriceRaw;
+                _lastTsNs = nowNs;
+                _lastMarkPx = tradePx;
+                EventsProcessed++;
+
+                // Local trading day rollover: reset ONLY daily risk baselines (never position or pending orders)
+                DateOnly localDay = GetLocalDate(nowNs, _cfg.TimeZone);
+                if (!_currentLocalDay.HasValue)
+                {
+                    _currentLocalDay = localDay;
+                }
+                else if (localDay != _currentLocalDay.Value)
+                {
+                    _currentLocalDay = localDay;
+                    Accounting.ResetDailyRiskBaseline(tradePx);
+                    _consecutiveStops = 0;
+                    _killSwitch = false;
+                }
+
+                // 0. Apply any 8h Funding Rate settlement crossed at <= nowNs for open positions
+                if (_fundingHistory != null)
+                {
+                    while (_fundingIdx < _fundingHistory.Count && _fundingHistory[_fundingIdx].TsEffectiveNs <= nowNs)
+                    {
+                        if (Accounting.NetPositionRaw != 0)
+                        {
+                            Accounting.ApplyFundingSettlement(tradePx, _fundingHistory[_fundingIdx].FundingRateBps);
+                        }
+                        _fundingIdx++;
+                    }
+                }
+
+                // 1. Check pending Entry (TakerMarket immediate on release OR MakerTradeThrough within TTL)
+                if (_pendingEntry.HasValue)
+                {
+                    var pe = _pendingEntry.Value;
+                    if (pe.IsTakerMarket)
+                    {
+                        if (nowNs >= pe.TsReleaseNs)
+                        {
+                            long fillPx = _runner.ApplyTakerSlippage(pe.Side, tradePx);
+                            long ackVis = nowNs + _cfg.FeedLatencyNs;
+                            Accounting.ApplyFill(
+                                pe.OrderId, pe.Side, OrderType.Market, isMaker: false,
+                                fillPx, pe.QtyRaw, tradePx,
+                                pe.TsDecisionNs, pe.TsReleaseNs, nowNs, ackVis, ExitReason.Entry);
+
+                            _runner.SetupBarriers(fillPx, pe.Side, pe.Atr12F64, _metaModel.Metadata, out _tpPriceRaw, out _slPriceRaw);
+                            _barsHeld = 0;
+                            _pendingEntry = null;
+                        }
+                    }
+                    else if (nowNs >= pe.TsExpiresNs)
+                    {
+                        _pendingEntry = null; // Maker entry expired without chasing market
+                    }
+                    else if (nowNs >= pe.TsReleaseNs && IsTradeThrough(pe.Side, pe.LimitPriceRaw, tradePx))
+                    {
+                        long ackVis = nowNs + _cfg.FeedLatencyNs;
+                        Accounting.ApplyFill(
+                            pe.OrderId, pe.Side, OrderType.Limit, isMaker: true,
+                            pe.LimitPriceRaw, pe.QtyRaw, pe.LimitPriceRaw,
+                            pe.TsDecisionNs, pe.TsReleaseNs, nowNs, ackVis, ExitReason.Entry);
+
+                        _runner.SetupBarriers(pe.LimitPriceRaw, pe.Side, pe.Atr12F64, _metaModel.Metadata, out _tpPriceRaw, out _slPriceRaw);
+                        _barsHeld = 0;
+                        _pendingEntry = null;
+                    }
+                }
+
+                // 2. Check open position exits on every real tick (SL -> Timeout Maker/Fallback -> TP Trade-Through)
+                if (Accounting.NetPositionRaw != 0)
+                {
+                    bool isLong = Accounting.NetPositionRaw > 0;
+                    Side exitSide = isLong ? Side.Ask : Side.Bid;
+                    long exitQty = Math.Abs(Accounting.NetPositionRaw);
+
+                    bool hitSl = _slPriceRaw > 0 && (isLong ? (tradePx <= _slPriceRaw) : (tradePx >= _slPriceRaw));
+                    if (hitSl)
+                    {
+                        long fillPx = _runner.ApplyTakerSlippage(exitSide, tradePx);
+                        Accounting.ApplyFill(
+                            _nextOrderId++, exitSide, OrderType.Market, isMaker: false,
+                            fillPx, exitQty, tradePx, nowNs, nowNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.StopLoss);
+                        _pendingTimeoutMaker = null;
+                        _consecutiveStops++;
+                        _cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
+                        _runner.CheckDailyKillSwitch(Accounting, tradePx, ref _killSwitch);
+                    }
+                    else if (_pendingTimeoutMaker.HasValue)
+                    {
+                        var ptm = _pendingTimeoutMaker.Value;
+                        if (nowNs >= ptm.TsReleaseNs && IsTradeThrough(ptm.Side, ptm.LimitPriceRaw, tradePx))
+                        {
+                            Accounting.ApplyFill(
+                                ptm.OrderId, ptm.Side, OrderType.Limit, isMaker: true,
+                                ptm.LimitPriceRaw, ptm.QtyRaw, ptm.LimitPriceRaw,
+                                ptm.TsDecisionNs, ptm.TsReleaseNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.VerticalTimeout);
+                            _pendingTimeoutMaker = null;
+                            _cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
+                            _runner.CheckDailyKillSwitch(Accounting, tradePx, ref _killSwitch);
+                        }
+                        else if (nowNs >= ptm.TsExpiresNs)
+                        {
+                            long fillPx = _runner.ApplyTakerSlippage(exitSide, tradePx);
+                            Accounting.ApplyFill(
+                                _nextOrderId++, exitSide, OrderType.Market, isMaker: false,
+                                fillPx, exitQty, tradePx, ptm.TsDecisionNs, nowNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.VerticalTimeout);
+                            _pendingTimeoutMaker = null;
+                            _cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
+                            _runner.CheckDailyKillSwitch(Accounting, tradePx, ref _killSwitch);
+                        }
+                    }
+                    else if (_tpPriceRaw > 0 && IsTradeThrough(exitSide, _tpPriceRaw, tradePx))
+                    {
+                        Accounting.ApplyFill(
+                            _nextOrderId++, exitSide, OrderType.Limit, isMaker: true,
+                            _tpPriceRaw, exitQty, _tpPriceRaw, nowNs, nowNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.TakeProfit);
+                        _consecutiveStops = 0;
+                        _cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
+                        _runner.CheckDailyKillSwitch(Accounting, tradePx, ref _killSwitch);
+                    }
+                }
+
+                // 3. Process any Dollar Bars that closed at or before nowNs
+                while (barIdx < bars.Count && bars[barIdx].TsCloseNs <= nowNs)
+                {
+                    var bar = bars[barIdx++];
+                    Accounting.RecordMarkToMarket(bar.TsCloseNs, bar.CloseRaw);
+                    _runner.CheckDailyKillSwitch(Accounting, bar.CloseRaw, ref _killSwitch);
+
+                    if (Accounting.NetPositionRaw != 0)
+                    {
+                        _barsHeld++;
+                        if (_barsHeld >= _runner._verticalBars && !_pendingTimeoutMaker.HasValue)
+                        {
+                            bool isLong = Accounting.NetPositionRaw > 0;
+                            Side exitSide = isLong ? Side.Ask : Side.Bid;
+                            long jitter = _cfg.JitterNs > 0 ? _rng.NextInt64Inclusive(_cfg.JitterNs) : 0;
+                            long tsDec = bar.TsVisibleNs;
+                            long tsRel = tsDec + _cfg.OrderLatencyNs + jitter;
+                            _pendingTimeoutMaker = new PendingMakerOrder(
+                                _nextOrderId++,
+                                exitSide,
+                                bar.CloseRaw,
+                                Math.Abs(Accounting.NetPositionRaw),
+                                tsDec,
+                                tsRel,
+                                tsRel + _barCfg.VerticalMakerFallbackNs,
+                                ExitReason.VerticalTimeout,
+                                bar.Atr12F64);
+                        }
+                        continue;
+                    }
+
+                    if (_pendingEntry.HasValue || _killSwitch || nowNs < _cooldownUntilNs) continue;
+                    if (_sim.Risk.MaxConsecutiveStops > 0 && _consecutiveStops >= _sim.Risk.MaxConsecutiveStops) continue;
+                    if (bar.PrimarySignal == 0) continue;
+
+                    SignalsEvaluated++;
+                    double probTp = _metaModel.PredictMetaProb(in bar);
+                    if (probTp < _barCfg.MetaProbThreshold) continue;
+
+                    int effectiveSig = _runner._contrarian ? -bar.PrimarySignal : bar.PrimarySignal;
+                    Side entrySide = effectiveSig > 0 ? Side.Bid : Side.Ask;
+                    long entryJitter = _cfg.JitterNs > 0 ? _rng.NextInt64Inclusive(_cfg.JitterNs) : 0;
+                    long entryDec = bar.TsVisibleNs;
+                    long entryRel = entryDec + _cfg.OrderLatencyNs + entryJitter;
+
+                    if (_runner._entryMode == EntryExecMode.TakerMarket)
+                    {
+                        _pendingEntry = new PendingMakerOrder(
+                            _nextOrderId++,
+                            entrySide,
+                            bar.CloseRaw,
+                            _cfg.OrderQtyRaw,
+                            entryDec,
+                            entryRel,
+                            long.MaxValue,
+                            ExitReason.Entry,
+                            bar.Atr12F64,
+                            IsTakerMarket: true);
+                    }
+                    else
+                    {
+                        long limitPx = entrySide == Side.Bid
+                            ? Math.Max(_cfg.TickSizeRaw, bar.CloseRaw - _cfg.TickSizeRaw)
+                            : bar.CloseRaw + _cfg.TickSizeRaw;
+
+                        _pendingEntry = new PendingMakerOrder(
+                            _nextOrderId++,
+                            entrySide,
+                            limitPx,
+                            _cfg.OrderQtyRaw,
+                            entryDec,
+                            entryRel,
+                            entryRel + _barCfg.MakerEntryTtlNs,
+                            ExitReason.Entry,
+                            bar.Atr12F64,
+                            IsTakerMarket: false);
+                    }
+                }
+            }
+        }
+
+        public ReplaySummary FinalizeSession()
+        {
+            if (EventsProcessed > 0 && _lastMarkPx > 0)
+            {
+                Accounting.RecordMarkToMarket(_lastTsNs, _lastMarkPx);
+            }
+
+            return new ReplaySummary(
+                EventsProcessed,
+                SignalsEvaluated,
+                Accounting.Fills.Count,
+                (long)Accounting.CalcTotalEquityQuoteRaw(_lastMarkPx),
+                Accounting.MaxDrawdownBps);
+        }
+
+        private static DateOnly GetLocalDate(long tsNs, TimeZoneInfo tz)
+        {
+            long ms = tsNs / 1_000_000L;
+            var utc = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime;
+            var local = TimeZoneInfo.ConvertTimeFromUtc(utc, tz);
+            return DateOnly.FromDateTime(local);
+        }
+    }
+
+    public ReplaySession CreateSession(
+        IMetaInferenceModel metaModel,
+        string runId,
+        IReadOnlyList<FundingPoint>? fundingHistory = null)
+        => new ReplaySession(this, metaModel, runId, fundingHistory);
+
+    public (ReplaySummary Summary, AccountingEngine Accounting) RunMultiDayReplay(
+        IReadOnlyList<(IReadOnlyList<MarketEvent> Trades, IReadOnlyList<DollarBarRecord> Bars)> days,
+        IMetaInferenceModel metaModel,
+        string runId,
+        IReadOnlyList<FundingPoint>? fundingHistory = null)
+    {
+        var session = CreateSession(metaModel, runId, fundingHistory);
+        foreach (var (trades, bars) in days)
+        {
+            session.ProcessDay(trades, bars);
+        }
+        return (session.FinalizeSession(), session.Accounting);
+    }
+
     public (ReplaySummary Summary, AccountingEngine Accounting) RunDayReplay(
         IReadOnlyList<MarketEvent> trades,
         IReadOnlyList<DollarBarRecord> bars,
@@ -88,239 +404,9 @@ public sealed class TradesOnlyReplayRunner
         string runId,
         IReadOnlyList<FundingPoint>? fundingHistory = null)
     {
-        var rng = new DeterministicRng(_sim.PrngSeed);
-        var accounting = new AccountingEngine(_cfg, _sim, runId);
-        ulong nextOrderId = 1;
-
-        PendingMakerOrder? pendingEntry = null;
-        PendingMakerOrder? pendingTimeoutMaker = null;
-
-        long tpPriceRaw = 0;
-        long slPriceRaw = 0;
-        int barsHeld = 0;
-        int consecutiveStops = 0;
-        long cooldownUntilNs = 0;
-        bool killSwitch = false;
-
-        int barIdx = 0;
-        int fundingIdx = 0;
-        if (fundingHistory != null && trades.Count > 0)
-        {
-            long firstTs = trades[0].TsExchangeNs;
-            while (fundingIdx < fundingHistory.Count && fundingHistory[fundingIdx].TsEffectiveNs < firstTs)
-                fundingIdx++;
-        }
-
-        int tradesCount = trades.Count;
-        int signalsEvaluated = 0;
-
-        for (int tIdx = 0; tIdx < tradesCount; tIdx++)
-        {
-            var tr = trades[tIdx];
-            if (tr.Priority != MarketEventKind.Trade) continue;
-            long nowNs = tr.TsExchangeNs;
-            long tradePx = tr.PriceRaw;
-
-            // 0. Apply any 8h Funding Rate settlement crossed at <= nowNs for open positions
-            if (fundingHistory != null)
-            {
-                while (fundingIdx < fundingHistory.Count && fundingHistory[fundingIdx].TsEffectiveNs <= nowNs)
-                {
-                    if (accounting.NetPositionRaw != 0)
-                    {
-                        accounting.ApplyFundingSettlement(tradePx, fundingHistory[fundingIdx].FundingRateBps);
-                    }
-                    fundingIdx++;
-                }
-            }
-
-            // 1. Check pending Entry (TakerMarket immediate on release OR MakerTradeThrough within TTL)
-            if (pendingEntry.HasValue)
-            {
-                var pe = pendingEntry.Value;
-                if (pe.IsTakerMarket)
-                {
-                    if (nowNs >= pe.TsReleaseNs)
-                    {
-                        long fillPx = ApplyTakerSlippage(pe.Side, tradePx);
-                        long ackVis = nowNs + _cfg.FeedLatencyNs;
-                        accounting.ApplyFill(
-                            pe.OrderId, pe.Side, OrderType.Market, isMaker: false,
-                            fillPx, pe.QtyRaw, tradePx,
-                            pe.TsDecisionNs, pe.TsReleaseNs, nowNs, ackVis, ExitReason.Entry);
-
-                        SetupBarriers(fillPx, pe.Side, pe.Atr12F64, metaModel.Metadata, out tpPriceRaw, out slPriceRaw);
-                        barsHeld = 0;
-                        pendingEntry = null;
-                    }
-                }
-                else if (nowNs >= pe.TsExpiresNs)
-                {
-                    pendingEntry = null; // Maker entry expired without chasing market
-                }
-                else if (nowNs >= pe.TsReleaseNs && IsTradeThrough(pe.Side, pe.LimitPriceRaw, tradePx))
-                {
-                    long ackVis = nowNs + _cfg.FeedLatencyNs;
-                    accounting.ApplyFill(
-                        pe.OrderId, pe.Side, OrderType.Limit, isMaker: true,
-                        pe.LimitPriceRaw, pe.QtyRaw, pe.LimitPriceRaw,
-                        pe.TsDecisionNs, pe.TsReleaseNs, nowNs, ackVis, ExitReason.Entry);
-
-                    SetupBarriers(pe.LimitPriceRaw, pe.Side, pe.Atr12F64, metaModel.Metadata, out tpPriceRaw, out slPriceRaw);
-                    barsHeld = 0;
-                    pendingEntry = null;
-                }
-            }
-
-            // 2. Check open position exits on every real tick (SL -> Timeout Maker/Fallback -> TP Trade-Through)
-            if (accounting.NetPositionRaw != 0)
-            {
-                bool isLong = accounting.NetPositionRaw > 0;
-                Side exitSide = isLong ? Side.Ask : Side.Bid;
-                long exitQty = Math.Abs(accounting.NetPositionRaw);
-
-                bool hitSl = slPriceRaw > 0 && (isLong ? (tradePx <= slPriceRaw) : (tradePx >= slPriceRaw));
-                if (hitSl)
-                {
-                    long fillPx = ApplyTakerSlippage(exitSide, tradePx);
-                    accounting.ApplyFill(
-                        nextOrderId++, exitSide, OrderType.Market, isMaker: false,
-                        fillPx, exitQty, tradePx, nowNs, nowNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.StopLoss);
-                    pendingTimeoutMaker = null;
-                    consecutiveStops++;
-                    cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
-                    CheckKillSwitch(accounting, tradePx, ref killSwitch);
-                }
-                else if (pendingTimeoutMaker.HasValue)
-                {
-                    var ptm = pendingTimeoutMaker.Value;
-                    if (nowNs >= ptm.TsReleaseNs && IsTradeThrough(ptm.Side, ptm.LimitPriceRaw, tradePx))
-                    {
-                        accounting.ApplyFill(
-                            ptm.OrderId, ptm.Side, OrderType.Limit, isMaker: true,
-                            ptm.LimitPriceRaw, ptm.QtyRaw, ptm.LimitPriceRaw,
-                            ptm.TsDecisionNs, ptm.TsReleaseNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.VerticalTimeout);
-                        pendingTimeoutMaker = null;
-                        cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
-                        CheckKillSwitch(accounting, tradePx, ref killSwitch);
-                    }
-                    else if (nowNs >= ptm.TsExpiresNs)
-                    {
-                        long fillPx = ApplyTakerSlippage(exitSide, tradePx);
-                        accounting.ApplyFill(
-                            nextOrderId++, exitSide, OrderType.Market, isMaker: false,
-                            fillPx, exitQty, tradePx, ptm.TsDecisionNs, nowNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.VerticalTimeout);
-                        pendingTimeoutMaker = null;
-                        cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
-                        CheckKillSwitch(accounting, tradePx, ref killSwitch);
-                    }
-                }
-                else if (tpPriceRaw > 0 && IsTradeThrough(exitSide, tpPriceRaw, tradePx))
-                {
-                    accounting.ApplyFill(
-                        nextOrderId++, exitSide, OrderType.Limit, isMaker: true,
-                        tpPriceRaw, exitQty, tpPriceRaw, nowNs, nowNs, nowNs, nowNs + _cfg.FeedLatencyNs, ExitReason.TakeProfit);
-                    consecutiveStops = 0;
-                    cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
-                    CheckKillSwitch(accounting, tradePx, ref killSwitch);
-                }
-            }
-
-            // 3. Process any Dollar Bars that closed at or before nowNs
-            while (barIdx < bars.Count && bars[barIdx].TsCloseNs <= nowNs)
-            {
-                var bar = bars[barIdx++];
-                accounting.RecordMarkToMarket(bar.TsCloseNs, bar.CloseRaw);
-                CheckKillSwitch(accounting, bar.CloseRaw, ref killSwitch);
-
-                if (accounting.NetPositionRaw != 0)
-                {
-                    barsHeld++;
-                    if (barsHeld >= _verticalBars && !pendingTimeoutMaker.HasValue)
-                    {
-                        bool isLong = accounting.NetPositionRaw > 0;
-                        Side exitSide = isLong ? Side.Ask : Side.Bid;
-                        long jitter = _cfg.JitterNs > 0 ? rng.NextInt64Inclusive(_cfg.JitterNs) : 0;
-                        long tsDec = bar.TsVisibleNs;
-                        long tsRel = tsDec + _cfg.OrderLatencyNs + jitter;
-                        pendingTimeoutMaker = new PendingMakerOrder(
-                            nextOrderId++,
-                            exitSide,
-                            bar.CloseRaw,
-                            Math.Abs(accounting.NetPositionRaw),
-                            tsDec,
-                            tsRel,
-                            tsRel + _barCfg.VerticalMakerFallbackNs,
-                            ExitReason.VerticalTimeout,
-                            bar.Atr12F64);
-                    }
-                    continue;
-                }
-
-                if (pendingEntry.HasValue || killSwitch || nowNs < cooldownUntilNs) continue;
-                if (_sim.Risk.MaxConsecutiveStops > 0 && consecutiveStops >= _sim.Risk.MaxConsecutiveStops) continue;
-                if (bar.PrimarySignal == 0) continue;
-
-                signalsEvaluated++;
-                double probTp = metaModel.PredictMetaProb(in bar);
-                if (probTp < _barCfg.MetaProbThreshold) continue;
-
-                int effectiveSig = _contrarian ? -bar.PrimarySignal : bar.PrimarySignal;
-                Side entrySide = effectiveSig > 0 ? Side.Bid : Side.Ask;
-                long entryJitter = _cfg.JitterNs > 0 ? rng.NextInt64Inclusive(_cfg.JitterNs) : 0;
-                long entryDec = bar.TsVisibleNs;
-                long entryRel = entryDec + _cfg.OrderLatencyNs + entryJitter;
-
-                if (_entryMode == EntryExecMode.TakerMarket)
-                {
-                    pendingEntry = new PendingMakerOrder(
-                        nextOrderId++,
-                        entrySide,
-                        bar.CloseRaw,
-                        _cfg.OrderQtyRaw,
-                        entryDec,
-                        entryRel,
-                        long.MaxValue,
-                        ExitReason.Entry,
-                        bar.Atr12F64,
-                        IsTakerMarket: true);
-                }
-                else
-                {
-                    long limitPx = entrySide == Side.Bid
-                        ? Math.Max(_cfg.TickSizeRaw, bar.CloseRaw - _cfg.TickSizeRaw)
-                        : bar.CloseRaw + _cfg.TickSizeRaw;
-
-                    pendingEntry = new PendingMakerOrder(
-                        nextOrderId++,
-                        entrySide,
-                        limitPx,
-                        _cfg.OrderQtyRaw,
-                        entryDec,
-                        entryRel,
-                        entryRel + _barCfg.MakerEntryTtlNs,
-                        ExitReason.Entry,
-                        bar.Atr12F64,
-                        IsTakerMarket: false);
-                }
-            }
-        }
-
-        if (tradesCount > 0)
-        {
-            var last = trades[^1];
-            accounting.RecordMarkToMarket(last.TsExchangeNs, last.PriceRaw);
-        }
-
-        long finalMark = tradesCount > 0 ? trades[^1].PriceRaw : 0;
-        var summary = new ReplaySummary(
-            tradesCount,
-            signalsEvaluated,
-            accounting.Fills.Count,
-            (long)accounting.CalcTotalEquityQuoteRaw(finalMark),
-            accounting.MaxDrawdownBps);
-
-        return (summary, accounting);
+        var session = CreateSession(metaModel, runId, fundingHistory);
+        session.ProcessDay(trades, bars);
+        return (session.FinalizeSession(), session.Accounting);
     }
 
     private void SetupBarriers(long entryPx, Side entrySide, double atr12F64, ModelMetadata meta, out long tpPriceRaw, out long slPriceRaw)
@@ -352,13 +438,14 @@ public sealed class TradesOnlyReplayRunner
         }
     }
 
-    private void CheckKillSwitch(AccountingEngine accounting, long markPx, ref bool killSwitch)
+    private void CheckDailyKillSwitch(AccountingEngine accounting, long markPx, ref bool killSwitch)
     {
         if (killSwitch) return;
         Int128 eq = accounting.CalcTotalEquityQuoteRaw(markPx);
-        if (accounting.PeakEquityQuoteRaw > 0 && eq < accounting.PeakEquityQuoteRaw)
+        Int128 baseline = accounting.DailyStartingEquityQuoteRaw;
+        if (baseline > 0 && eq < baseline)
         {
-            Int128 ddBps = FixedPoint.DivCeil((accounting.PeakEquityQuoteRaw - eq) * 10_000, accounting.PeakEquityQuoteRaw);
+            Int128 ddBps = FixedPoint.DivCeil((baseline - eq) * 10_000, baseline);
             if (ddBps >= _sim.Risk.MaxDailyDrawdownBps)
                 killSwitch = true;
         }

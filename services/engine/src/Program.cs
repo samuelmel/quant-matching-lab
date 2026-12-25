@@ -196,9 +196,9 @@ switch (command)
         }
 
         var runner = new TradesOnlyReplayRunner(instCfg, simCfg, entryMode, contrarian, verticalBars);
-        int totalSignals = 0;
-        int totalEntriesFilled = 0;
-        Int128 totalFundingQuote = 0;
+        var session = runner.CreateSession(metaModel, runId, fundingHistory);
+        int prevFills = 0;
+        int prevSignals = 0;
         foreach (var d in dateList)
         {
             string trPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={d}");
@@ -216,27 +216,79 @@ switch (command)
             var bars = builder.BuildBarsForDay(trades, threshold, fundingHistory);
             if (dayNotional > 0) prevDailyNotionals.Add(dayNotional);
 
-            string dayRunId = dateList.Length == 1 ? runId : $"{runId}_{d.Replace("-", "")}";
-            var (summary, accounting) = runner.RunDayReplay(trades, bars, metaModel, dayRunId, fundingHistory);
+            session.ProcessDay(trades, bars);
 
-            int dayEntries = accounting.Fills.Count(f => f.ExitReason == "ENTRY");
-            totalSignals += summary.FeaturesSampled;
-            totalEntriesFilled += dayEntries;
-            totalFundingQuote += accounting.TotalFundingQuoteRaw;
-
-            string resDir = Path.Combine(dataDir, "results", $"run_id={dayRunId}");
-            await ParquetWriters.WriteFillsAsync(Path.Combine(resDir, "fills.parquet"), accounting.Fills);
-            await ParquetWriters.WriteEquityCurveAsync(Path.Combine(resDir, "equity_curve.parquet"), accounting.EquitySnapshots);
-            Console.WriteLine($"[replay-bars:{entryMode}] {d}: Trades={summary.EventsProcessed:N0}, PrimarySignals={summary.FeaturesSampled}, EntriesFilled={dayEntries}, TotalFills={summary.TotalFills}, MaxDD={summary.MaxDrawdownBps}bps");
+            int dayFills = session.Accounting.Fills.Count - prevFills;
+            int daySignals = session.SignalsEvaluated - prevSignals;
+            prevFills = session.Accounting.Fills.Count;
+            prevSignals = session.SignalsEvaluated;
+            Console.WriteLine($"[replay-bars:{entryMode}] {d}: Trades={trades.Count:N0}, DaySignals={daySignals}, DayFills={dayFills}, OpenPos={session.Accounting.NetPositionRaw}, MaxDD={session.Accounting.MaxDrawdownBps}bps");
         }
-        double fillRate = totalSignals > 0 ? (100.0 * totalEntriesFilled / totalSignals) : 0.0;
-        double fundingUsd = (double)totalFundingQuote / instCfg.QuoteScale;
-        Console.WriteLine($"[replay-bars:{entryMode}] TOTAL: PrimarySignals={totalSignals}, EntriesFilled={totalEntriesFilled}, EntryFillRate={fillRate:F1}%, NetFunding={fundingUsd:F6}");
+
+        var finalSummary = session.FinalizeSession();
+        string resDir = Path.Combine(dataDir, "results", $"run_id={runId}");
+        await ParquetWriters.WriteFillsAsync(Path.Combine(resDir, "fills.parquet"), session.Accounting.Fills);
+        await ParquetWriters.WriteEquityCurveAsync(Path.Combine(resDir, "equity_curve.parquet"), session.Accounting.EquitySnapshots);
+
+        int totalEntriesFilled = session.Accounting.Fills.Count(f => f.ExitReason == "ENTRY");
+        double fillRate = finalSummary.FeaturesSampled > 0 ? (100.0 * totalEntriesFilled / finalSummary.FeaturesSampled) : 0.0;
+        double fundingUsd = (double)session.Accounting.TotalFundingQuoteRaw / instCfg.QuoteScale;
+        Console.WriteLine($"[replay-bars:{entryMode}] TOTAL ({runId}): Trades={finalSummary.EventsProcessed:N0}, PrimarySignals={finalSummary.FeaturesSampled}, EntriesFilled={totalEntriesFilled}, EntryFillRate={fillRate:F1}%, TotalFills={finalSummary.TotalFills}, NetFunding={fundingUsd:F6}, MaxDD={finalSummary.MaxDrawdownBps}bps");
+        return 0;
+    }
+
+    case "replay-l1":
+    {
+        string datesArg = GetArg(args, "--dates") ?? date;
+        var dateList = datesArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Array.Sort(dateList, StringComparer.Ordinal);
+
+        var runner = new QuotesOnlyReplayRunner(instCfg, simCfg);
+        var session = runner.CreateSession(runId);
+
+        string? warmupArg = GetArg(args, "--warmup-dates");
+        if (!string.IsNullOrEmpty(warmupArg))
+        {
+            var warmupDates = warmupArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Array.Sort(warmupDates, StringComparer.Ordinal);
+            foreach (var wd in warmupDates)
+            {
+                string wPath = Path.Combine(dataDir, "raw", "l1_quotes", $"symbol={symbol}", $"date={wd}");
+                var wQuotes = await QuotesOnlyReplayRunner.ReadL1QuotesAsync(wPath);
+                if (wQuotes.Count > 0)
+                {
+                    session.ProcessDay(wQuotes, isWarmup: true);
+                }
+            }
+        }
+
+        int prevFills = 0;
+        foreach (var d in dateList)
+        {
+            string qPath = Path.Combine(dataDir, "raw", "l1_quotes", $"symbol={symbol}", $"date={d}");
+            var quotes = await QuotesOnlyReplayRunner.ReadL1QuotesAsync(qPath);
+            if (quotes.Count == 0) continue;
+
+            session.ProcessDay(quotes, isWarmup: false);
+            int dayFills = session.Accounting.Fills.Count - prevFills;
+            prevFills = session.Accounting.Fills.Count;
+            if (dayFills > 0)
+            {
+                Console.WriteLine($"[replay-l1] {d}: Quotes={quotes.Count:N0}, DayFills={dayFills}, CumFills={session.Accounting.Fills.Count}, MaxDD={session.Accounting.MaxDrawdownBps}bps");
+            }
+        }
+
+        var finalSummary = session.FinalizeSession();
+        string resDir = Path.Combine(dataDir, "results", $"run_id={runId}");
+        await ParquetWriters.WriteFillsAsync(Path.Combine(resDir, "fills.parquet"), session.Accounting.Fills);
+        await ParquetWriters.WriteEquityCurveAsync(Path.Combine(resDir, "equity_curve.parquet"), session.Accounting.EquitySnapshots);
+
+        Console.WriteLine($"[replay-l1] TOTAL ({runId}): Quotes={finalSummary.QuotesProcessed:N0}, TradingDays={finalSummary.DaysProcessed}, QualifiedDays={finalSummary.DaysQualified}, Signals={finalSummary.SignalsTriggered}, TotalFills={finalSummary.TotalFills}, MaxDD={finalSummary.MaxDrawdownBps}bps");
         return 0;
     }
 
     default:
-        Console.Error.WriteLine($"Unknown command '{command}'. Expected: export-features | replay | export-bars | replay-bars | paper-live");
+        Console.Error.WriteLine($"Unknown command '{command}'. Expected: export-features | replay | export-bars | replay-bars | replay-l1 | paper-live");
         return 1;
 }
 

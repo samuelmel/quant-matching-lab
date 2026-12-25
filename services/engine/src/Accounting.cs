@@ -40,6 +40,7 @@ public sealed class AccountingEngine
     private readonly string _runId;
 
     public Int128 InitialEquityQuoteRaw { get; }
+    public Int128 DailyStartingEquityQuoteRaw { get; private set; }
     public Int128 RealizedPnlQuoteRaw { get; private set; }
     public Int128 TotalFeesQuoteRaw { get; private set; }
     public Int128 TotalFundingQuoteRaw { get; private set; }
@@ -57,7 +58,17 @@ public sealed class AccountingEngine
         _cfg = cfg;
         _runId = runId;
         InitialEquityQuoteRaw = cfg.InitialEquityQuoteRaw(sim);
+        DailyStartingEquityQuoteRaw = InitialEquityQuoteRaw;
         PeakEquityQuoteRaw = InitialEquityQuoteRaw;
+    }
+
+    /// <summary>
+    /// Resets only the daily drawdown baseline at local trading day rollover.
+    /// Open positions, average entry price, realized PnL, and cumulative PeakEquity remain intact.
+    /// </summary>
+    public void ResetDailyRiskBaseline(long markPriceRaw)
+    {
+        DailyStartingEquityQuoteRaw = CalcTotalEquityQuoteRaw(markPriceRaw);
     }
 
     /// <summary>

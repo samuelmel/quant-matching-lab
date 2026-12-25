@@ -552,4 +552,184 @@ public class EngineAcceptanceTests
 
         return list;
     }
+
+    // -------------------------------------------------------------------------
+    // TEST 14: Continuous Multi-Day Carry-Over (Position crosses 00:00 UTC)
+    // -------------------------------------------------------------------------
+    [Fact]
+    public async Task Test14_MultiDayCarryOver()
+    {
+        var instruments = ConfigLoader.LoadInstruments(Path.Combine(ConfigDir, "instruments.yaml"));
+        var sim = ConfigLoader.LoadSimulation(Path.Combine(ConfigDir, "simulation.yaml"));
+        var eth = instruments["ETHUSDT_PERP"];
+
+        long day1StartNs = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
+        long day2StartNs = new DateTimeOffset(2026, 6, 2, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
+        long t2330 = day1StartNs + (23L * 3600 + 30L * 60) * 1_000_000_000L;
+        long t2355 = day1StartNs + (23L * 3600 + 55L * 60) * 1_000_000_000L;
+        long t0015 = day2StartNs + (15L * 60) * 1_000_000_000L;
+        long t0115 = day2StartNs + (1L * 3600 + 15L * 60) * 1_000_000_000L;
+
+        long basePx = 3000L * eth.PriceScale; // $3,000.00
+        long tpCrossPx = 3050L * eth.PriceScale; // +$50 (> TP of 1.5 * $10 ATR = $15)
+
+        // Day 1: signal closes at 23:30 UTC, trade-through fills Long at 23:30:05 UTC, stays open at 23:55 UTC
+        var day1Trades = new List<MarketEvent>
+        {
+            new(t2330, t2330, MarketEventKind.Trade, 1, 255, Side.Bid, 0, basePx, eth.OrderQtyRaw),
+            new(t2330 + 5_000_000_000L, t2330 + 5_000_000_000L, MarketEventKind.Trade, 2, 255, Side.Ask, 1, basePx - 2 * eth.TickSizeRaw, eth.OrderQtyRaw),
+            new(t2355, t2355, MarketEventKind.Trade, 3, 255, Side.Bid, 0, basePx + 2L * eth.PriceScale, eth.OrderQtyRaw),
+        };
+        var day1Bars = new List<DollarBarRecord>
+        {
+            new(1, t2330 - 600_000_000_000L, t2330, t2330 + eth.FeedLatencyNs,
+                basePx, basePx, basePx, basePx, eth.OrderQtyRaw, 0, eth.OrderQtyRaw, 0, 1, false,
+                0.5f, 0.5f, 2.0f, 1.0f, 0f, 0f, 0f, 0f, 0f, 6f, 0f, 1f, 10.0, 1) // PrimarySignal=+1, ATR=$10
+        };
+
+        // Day 2: crosses midnight intact, MTM at 00:15 UTC still open, hits TP at 01:15 UTC
+        var day2Trades = new List<MarketEvent>
+        {
+            new(t0015, t0015, MarketEventKind.Trade, 4, 255, Side.Bid, 0, basePx + 5L * eth.PriceScale, eth.OrderQtyRaw),
+            new(t0115, t0115, MarketEventKind.Trade, 5, 255, Side.Bid, 0, tpCrossPx, eth.OrderQtyRaw),
+        };
+        var day2Bars = new List<DollarBarRecord>
+        {
+            new(2, day2StartNs, t0015, t0015 + eth.FeedLatencyNs,
+                basePx, basePx + 5L * eth.PriceScale, basePx, basePx + 5L * eth.PriceScale, eth.OrderQtyRaw, 0, eth.OrderQtyRaw, 0, 1, false,
+                0.9f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 6f, 0f, 1f, 10.0, 0),
+        };
+
+        var runner = new TradesOnlyReplayRunner(eth, sim, EntryExecMode.MakerTradeThrough, contrarian: false, verticalBarsOverride: 12);
+        var model = new BypassMetaModel(k1Tp: 1.5, k2Sl: 1.0);
+        var days = new List<(IReadOnlyList<MarketEvent>, IReadOnlyList<DollarBarRecord>)>
+        {
+            (day1Trades, day1Bars),
+            (day2Trades, day2Bars)
+        };
+
+        var (sum1, acc1) = runner.RunMultiDayReplay(days, model, "test14_carryover");
+        var (sum2, acc2) = runner.RunMultiDayReplay(days, model, "test14_carryover");
+
+        // (a) Exactly 2 fills: ENTRY on Day 1, TP on Day 2
+        Assert.Equal(2, acc1.Fills.Count);
+        Assert.Equal("ENTRY", acc1.Fills[0].ExitReason);
+        Assert.True(acc1.Fills[0].TsExecutionNs < day2StartNs);
+        Assert.Equal("TP", acc1.Fills[1].ExitReason);
+        Assert.True(acc1.Fills[1].TsExecutionNs >= day2StartNs);
+
+        // (b) Position carried across 00:00 UTC intact (00:15 UTC bar MTM snapshot still has open position)
+        var snapDay2Open = acc1.EquitySnapshots.First(s => s.TsNs == t0015);
+        Assert.Equal(eth.OrderQtyRaw, snapDay2Open.NetPositionRaw);
+        Assert.True(snapDay2Open.UnrealizedPnlQuoteRaw > 0);
+        Assert.Equal(0L, acc1.NetPositionRaw); // Closed at TP on Day 2
+
+        // (c) Realized PnL settled positively on Day 2
+        Assert.True(acc1.RealizedPnlQuoteRaw > 0);
+        Assert.Equal(sum1.FinalEquityQuoteRaw, sum2.FinalEquityQuoteRaw);
+
+        // (d) Bit-for-bit SHA-256 determinism across two runs
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"qengine_t14_{Guid.NewGuid():N}");
+        try
+        {
+            string f1 = Path.Combine(tmpDir, "fills1.parquet");
+            string f2 = Path.Combine(tmpDir, "fills2.parquet");
+            string e1 = Path.Combine(tmpDir, "eq1.parquet");
+            string e2 = Path.Combine(tmpDir, "eq2.parquet");
+            await ParquetWriters.WriteFillsAsync(f1, acc1.Fills);
+            await ParquetWriters.WriteFillsAsync(f2, acc2.Fills);
+            await ParquetWriters.WriteEquityCurveAsync(e1, acc1.EquitySnapshots);
+            await ParquetWriters.WriteEquityCurveAsync(e2, acc2.EquitySnapshots);
+
+            static string Sha256Hex(string p) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(p)));
+            Assert.Equal(Sha256Hex(f1), Sha256Hex(f2));
+            Assert.Equal(Sha256Hex(e1), Sha256Hex(e2));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 15: Dukascopy EURUSD Real L1 Execution, Int128 Commission & 16:30 EOD_FLATTEN
+    // -------------------------------------------------------------------------
+    [Fact]
+    public void Test15_DukascopyL1Execution()
+    {
+        var instruments = ConfigLoader.LoadInstruments(Path.Combine(ConfigDir, "instruments.yaml"));
+        var sim = ConfigLoader.LoadSimulation(Path.Combine(ConfigDir, "simulation.yaml"));
+        var eur = instruments["EURUSD"];
+
+        var runner = new QuotesOnlyReplayRunner(eur, sim, slippageRaw: 1, minAsianRangeRaw: 100, compressionRatioMax: 0.75, maxSpreadBps: 1.5, tpMult: 1.5, slMult: 0.75);
+        var session = runner.CreateSession("test15_eurusd_l1");
+
+        // 14 warmup trading days with 80 pips (800 pipettes) daily range -> daily_atr_14 = 800
+        for (int d = 0; d < 14; d++)
+        {
+            long dayNs = new DateTimeOffset(2026, 5, 10 + d, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
+            var wQuotes = new List<L1QuoteEvent>
+            {
+                new(dayNs + 3600_000_000_000L, 110_000, 110_010, 100, 100),
+                new(dayNs + 10 * 3600_000_000_000L, 110_800, 110_810, 100, 100),
+                new(dayNs + 16 * 3600_000_000_000L, 110_400, 110_410, 100, 100),
+            };
+            session.ProcessDay(wQuotes, isWarmup: true);
+        }
+
+        // Day 15 (Long breakout -> TP):
+        // Asian session (00:00-06:59 UTC): bid low = 110_000, ask high = 110_200 -> asian_range = 200 (< 0.75 * 800 = 600, >= 100)
+        long d15 = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
+        long h(long hrs, long mins = 0, long secs = 0) => d15 + (hrs * 3600L + mins * 60L + secs) * 1_000_000_000L;
+
+        var day15Quotes = new List<L1QuoteEvent>
+        {
+            new(h(1, 0), 110_000, 110_010, 100, 100),      // asian_low = 110_000
+            new(h(5, 0), 110_190, 110_200, 100, 100),      // asian_high = 110_200 (range = 200)
+            new(h(7, 10), 110_240, 110_250, 100, 100),     // 07:00-07:15 bar mid = 110_245 > 110_200, spread = 0.91 bps <= 1.5
+            new(h(7, 15, 0), 110_245, 110_255, 100, 100),  // triggers 07:15 bar close -> schedules Long entry (+35..40ms)
+            new(h(7, 15, 1), 110_250, 110_260, 100, 100),  // fills Long at ask_raw + 1 = 110_261 (TP = 110_261 + 300 = 110_561)
+            new(h(10, 0), 110_570, 110_580, 100, 100),     // bid_raw=110_570 >= 110_561 -> TP exit at bid_raw - 1 = 110_569
+        };
+        session.ProcessDay(day15Quotes, isWarmup: false);
+
+        Assert.Equal(2, session.Accounting.Fills.Count);
+        var entry1 = session.Accounting.Fills[0];
+        var exit1 = session.Accounting.Fills[1];
+        Assert.Equal("ENTRY", entry1.ExitReason);
+        Assert.Equal((byte)Side.Bid, entry1.Side);
+        Assert.Equal(110_261L, entry1.FillPriceRaw); // strictly ask_raw (110_260) + 1 pipette
+        Assert.Equal(350L, entry1.FeeQuoteRaw);      // $0.035 * 10^4 per micro-lot per side
+        Assert.Equal("TP", exit1.ExitReason);
+        Assert.Equal(110_569L, exit1.FillPriceRaw);  // strictly bid_raw (110_570) - 1 pipette
+        Assert.Equal(350L, exit1.FeeQuoteRaw);       // $0.070 round-trip total commission
+
+        // Day 16 (Short breakout -> EOD_FLATTEN at 16:30 UTC):
+        long d16 = new DateTimeOffset(2026, 6, 2, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
+        long h2(long hrs, long mins = 0, long secs = 0) => d16 + (hrs * 3600L + mins * 60L + secs) * 1_000_000_000L;
+
+        var day16Quotes = new List<L1QuoteEvent>
+        {
+            new(h2(1, 0), 110_500, 110_510, 100, 100),     // asian_low = 110_500
+            new(h2(5, 0), 110_690, 110_700, 100, 100),     // asian_high = 110_700 (range = 200)
+            new(h2(7, 10), 110_450, 110_460, 100, 100),    // mid = 110_455 < 110_500 -> Short breakout
+            new(h2(7, 15, 0), 110_445, 110_455, 100, 100), // closes 07:15 bar
+            new(h2(7, 15, 1), 110_440, 110_450, 100, 100), // fills Short at bid_raw - 1 = 110_439
+            new(h2(16, 30, 0), 110_390, 110_400, 100, 100),// 16:30 UTC -> mandatory EOD_FLATTEN at ask_raw + 1 = 110_401
+            new(h2(18, 0, 0), 110_900, 110_910, 100, 100), // post-flatten move has zero effect
+        };
+        session.ProcessDay(day16Quotes, isWarmup: false);
+
+        Assert.Equal(4, session.Accounting.Fills.Count);
+        var entry2 = session.Accounting.Fills[2];
+        var exit2 = session.Accounting.Fills[3];
+        Assert.Equal("ENTRY", entry2.ExitReason);
+        Assert.Equal((byte)Side.Ask, entry2.Side);
+        Assert.Equal(110_439L, entry2.FillPriceRaw); // strictly bid_raw (110_440) - 1 pipette
+        Assert.Equal("EOD_FLATTEN", exit2.ExitReason);
+        Assert.Equal(110_401L, exit2.FillPriceRaw);  // strictly ask_raw (110_400) + 1 pipette
+        Assert.Equal(0L, session.Accounting.NetPositionRaw); // flat overnight
+        Assert.Equal(1400L, (long)session.Accounting.TotalFeesQuoteRaw); // 4 fills * $0.035 = $0.14
+    }
 }
+
