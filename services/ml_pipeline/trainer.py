@@ -146,7 +146,9 @@ def train_bars_meta_model(
         labeled_parts.append(lbl_df)
 
     full_df = pl.concat(labeled_parts, how="vertical").sort("ts_close_ns")
-    cand_df = full_df.filter(pl.col("primary_signal") != 0)
+    raw_cand_count = full_df.filter(pl.col("primary_signal") != 0).height
+    cand_df = full_df.filter((pl.col("primary_signal") != 0) & (pl.col("entry_filled") == True))
+    print(f"[trainer:bars] Primary candidates={raw_cand_count} -> actually filled={cand_df.height} ({100.0 * cand_df.height / max(1, raw_cand_count):.1f}% fill rate)")
 
     if cand_df.height < 10:
         raise ValueError(f"Too few Primary Model candidate signals ({cand_df.height}) across {len(dates)} days.")

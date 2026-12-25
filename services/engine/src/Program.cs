@@ -149,18 +149,25 @@ switch (command)
         var dateList = datesArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         Array.Sort(dateList, StringComparer.Ordinal);
 
+        bool bypassMeta = args.Contains("--bypass-meta");
+        string entryModeArg = GetArg(args, "--entry-exec-mode", "maker_trade_through")!;
+        var entryMode = entryModeArg.Equals("taker_market", StringComparison.OrdinalIgnoreCase)
+            ? EntryExecMode.TakerMarket
+            : EntryExecMode.MakerTradeThrough;
+
         string fundingPath = Path.Combine(dataDir, "raw", "funding", $"symbol={symbol}", "funding.parquet");
         var fundingHistory = await DollarBarBuilder.ReadFundingHistoryAsync(fundingPath);
 
-        string onnxPath = Path.Combine(dataDir, "models", $"{modelPrefix}.onnx");
-        string metaPath = Path.Combine(dataDir, "models", $"{modelPrefix}.meta.json");
-        using var metaModel = new OnnxInferenceModel(onnxPath, metaPath);
+        using IMetaInferenceModel metaModel = bypassMeta
+            ? new BypassMetaModel(k1Tp: 2.0, k2Sl: 1.0)
+            : new OnnxInferenceModel(
+                Path.Combine(dataDir, "models", $"{modelPrefix}.onnx"),
+                Path.Combine(dataDir, "models", $"{modelPrefix}.meta.json"));
 
         var builder = new DollarBarBuilder(instCfg, simCfg);
         var prevDailyNotionals = new List<Int128>();
         Int128 fallbackThreshold = (Int128)10_000_000 * instCfg.QuoteScale;
 
-        // Pre-load lookback days if --warmup-dates is provided so eval day 0 has causal threshold & ATR/CVD state
         string? warmupArg = GetArg(args, "--warmup-dates");
         if (!string.IsNullOrEmpty(warmupArg))
         {
@@ -183,12 +190,14 @@ switch (command)
             }
         }
 
-        var runner = new TradesOnlyReplayRunner(instCfg, simCfg);
+        var runner = new TradesOnlyReplayRunner(instCfg, simCfg, entryMode);
+        int totalSignals = 0;
+        int totalEntriesFilled = 0;
         foreach (var d in dateList)
         {
             string trPath = Path.Combine(dataDir, "raw", "trades", $"symbol={symbol}", $"date={d}");
             var trades = await StreamMerger.ReadTradeEventsAsync(trPath);
-            trades.Sort(StreamMerger.CompareMarketEvents);
+            EnsureSorted(trades);
 
             var lookback = prevDailyNotionals.Count > simCfg.DollarBars.ThresholdLookbackDays
                 ? prevDailyNotionals.GetRange(prevDailyNotionals.Count - simCfg.DollarBars.ThresholdLookbackDays, simCfg.DollarBars.ThresholdLookbackDays)
@@ -204,17 +213,35 @@ switch (command)
             string dayRunId = dateList.Length == 1 ? runId : $"{runId}_{d.Replace("-", "")}";
             var (summary, accounting) = runner.RunDayReplay(trades, bars, metaModel, dayRunId);
 
+            int dayEntries = accounting.Fills.Count(f => f.ExitReason == "ENTRY");
+            totalSignals += summary.FeaturesSampled;
+            totalEntriesFilled += dayEntries;
+
             string resDir = Path.Combine(dataDir, "results", $"run_id={dayRunId}");
             await ParquetWriters.WriteFillsAsync(Path.Combine(resDir, "fills.parquet"), accounting.Fills);
             await ParquetWriters.WriteEquityCurveAsync(Path.Combine(resDir, "equity_curve.parquet"), accounting.EquitySnapshots);
-            Console.WriteLine($"[replay-bars] {d} (run={dayRunId}): Trades={summary.EventsProcessed:N0}, Signals={summary.FeaturesSampled}, Fills={summary.TotalFills}, MaxDD={summary.MaxDrawdownBps}bps");
+            Console.WriteLine($"[replay-bars:{entryMode}] {d}: Trades={summary.EventsProcessed:N0}, PrimarySignals={summary.FeaturesSampled}, EntriesFilled={dayEntries}, TotalFills={summary.TotalFills}, MaxDD={summary.MaxDrawdownBps}bps");
         }
+        double fillRate = totalSignals > 0 ? (100.0 * totalEntriesFilled / totalSignals) : 0.0;
+        Console.WriteLine($"[replay-bars:{entryMode}] TOTAL: PrimarySignals={totalSignals}, EntriesFilled={totalEntriesFilled}, EntryFillRate={fillRate:F1}%");
         return 0;
     }
 
     default:
         Console.Error.WriteLine($"Unknown command '{command}'. Expected: export-features | replay | export-bars | replay-bars | paper-live");
         return 1;
+}
+
+static void EnsureSorted(List<MarketEvent> events)
+{
+    for (int i = 1; i < events.Count; i++)
+    {
+        if (StreamMerger.CompareMarketEvents(events[i - 1], events[i]) > 0)
+        {
+            events.Sort(StreamMerger.CompareMarketEvents);
+            return;
+        }
+    }
 }
 
 static string ResolveOkxInstId(string sym) => sym.ToUpperInvariant() switch

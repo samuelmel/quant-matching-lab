@@ -44,6 +44,9 @@ champion-challenger-eth-bars-30d:
 champion-challenger-eth-bars-90d:
 	$(PYTHON) services/ml_pipeline/champion_challenger.py --symbol ETHUSDT_PERP --train-days 60 --eval-days 30 --end-date 2026-12-23 --config-dir config --data-dir data
 
+ab-primary-eth-90d:
+	$(PYTHON) services/ml_pipeline/ab_primary_90d.py --symbol ETHUSDT_PERP --days 90 --warmup-days 7 --end-date 2026-12-23 --config-dir config --data-dir data
+
 paper-live:
 	dotnet run --project services/engine/src/QuantEngine.csproj -c Release -- paper-live --symbol $(SYMBOL) --run-id paper_live_001 --duration-s 30 --config-dir config --data-dir data
 

@@ -1,5 +1,22 @@
 namespace QuantEngine;
 
+public enum EntryExecMode : byte
+{
+    MakerTradeThrough = 0,
+    TakerMarket = 1
+}
+
+public sealed class BypassMetaModel : IMetaInferenceModel
+{
+    public ModelMetadata Metadata { get; }
+    public BypassMetaModel(double k1Tp = 2.0, double k2Sl = 1.0)
+    {
+        Metadata = new ModelMetadata { K1Tp = k1Tp, K2Sl = k2Sl, Classes = new() { 0, 1 } };
+    }
+    public double PredictMetaProb(in DollarBarRecord bar) => 1.0;
+    public void Dispose() { }
+}
+
 public readonly record struct PendingMakerOrder(
     ulong OrderId,
     Side Side,
@@ -9,14 +26,15 @@ public readonly record struct PendingMakerOrder(
     long TsReleaseNs,
     long TsExpiresNs,
     ExitReason Reason,
-    double Atr12F64);
+    double Atr12F64,
+    bool IsTakerMarket = false);
 
 /// <summary>
 /// Rota A Trades-Only Replay Engine (100% real trades, zero synthetic L1 book):
-///   - Evaluates Primary Causal Model + Binary Meta-Label ONNX at each DollarBar close
-///   - Conservative Trade-Through Maker fill:
-///       * Buy Limit fills ONLY when a real market trade prints strictly BELOW limitPrice (trade < limit) within TTL
-///       * Sell Limit fills ONLY when a real market trade prints strictly ABOVE limitPrice (trade > limit) within TTL
+///   - Evaluates Primary Causal Model (+ optional Binary Meta-Label ONNX, or BypassMetaModel)
+///   - Entry Modes:
+///       * MakerTradeThrough: Buy Limit fills ONLY on strict trade < limit within TTL; Sell Limit ONLY on trade > limit
+///       * TakerMarket: fills immediately on first real trade >= ts_release + taker_slippage_bps (zero adverse selection!)
 ///   - Exits:
 ///       * TP: Limit Maker (Trade-Through)
 ///       * SL: Taker Market at next real trade price + taker_slippage_bps
@@ -27,17 +45,21 @@ public sealed class TradesOnlyReplayRunner
     private readonly InstrumentConfig _cfg;
     private readonly SimulationConfig _sim;
     private readonly DollarBarsConfig _barCfg;
+    private readonly EntryExecMode _entryMode;
 
-    public TradesOnlyReplayRunner(InstrumentConfig cfg, SimulationConfig sim)
+    public TradesOnlyReplayRunner(
+        InstrumentConfig cfg,
+        SimulationConfig sim,
+        EntryExecMode entryMode = EntryExecMode.MakerTradeThrough)
     {
         _cfg = cfg;
         _sim = sim;
         _barCfg = sim.DollarBars;
+        _entryMode = entryMode;
     }
 
     /// <summary>
     /// Strict Trade-Through predicate: returns true ONLY if marketTradePrice is strictly better than limitPrice.
-    /// (Buy Limit at 100.00 does NOT fill at 100.00; fills at 99.99. Sell Limit at 100.00 fills at 100.01.)
     /// </summary>
     public static bool IsTradeThrough(Side orderSide, long limitPriceRaw, long marketTradePriceRaw)
     {
@@ -84,13 +106,29 @@ public sealed class TradesOnlyReplayRunner
             long nowNs = tr.TsExchangeNs;
             long tradePx = tr.PriceRaw;
 
-            // 1. Check pending Maker Entry (Trade-Through or TTL expiry)
+            // 1. Check pending Entry (TakerMarket immediate on release OR MakerTradeThrough within TTL)
             if (pendingEntry.HasValue)
             {
                 var pe = pendingEntry.Value;
-                if (nowNs >= pe.TsExpiresNs)
+                if (pe.IsTakerMarket)
                 {
-                    pendingEntry = null; // Expired without chasing market
+                    if (nowNs >= pe.TsReleaseNs)
+                    {
+                        long fillPx = ApplyTakerSlippage(pe.Side, tradePx);
+                        long ackVis = nowNs + _cfg.FeedLatencyNs;
+                        accounting.ApplyFill(
+                            pe.OrderId, pe.Side, OrderType.Market, isMaker: false,
+                            fillPx, pe.QtyRaw, tradePx,
+                            pe.TsDecisionNs, pe.TsReleaseNs, nowNs, ackVis, ExitReason.Entry);
+
+                        SetupBarriers(fillPx, pe.Side, pe.Atr12F64, metaModel.Metadata, out tpPriceRaw, out slPriceRaw);
+                        barsHeld = 0;
+                        pendingEntry = null;
+                    }
+                }
+                else if (nowNs >= pe.TsExpiresNs)
+                {
+                    pendingEntry = null; // Maker entry expired without chasing market
                 }
                 else if (nowNs >= pe.TsReleaseNs && IsTradeThrough(pe.Side, pe.LimitPriceRaw, tradePx))
                 {
@@ -100,26 +138,7 @@ public sealed class TradesOnlyReplayRunner
                         pe.LimitPriceRaw, pe.QtyRaw, pe.LimitPriceRaw,
                         pe.TsDecisionNs, pe.TsReleaseNs, nowNs, ackVis, ExitReason.Entry);
 
-                    // Compute Triple Barrier TP/SL from bar's ATR_12
-                    double rtCostFrac = _cfg.FeeModel == FeeModel.PercentagePpm
-                        ? (2.0 * _cfg.TakerFeePpm) / 1_000_000.0
-                        : 0.0004;
-                    long minTpDelta = (long)Math.Ceiling(pe.LimitPriceRaw * (3.0 * rtCostFrac));
-                    long atrRaw = (long)Math.Round(pe.Atr12F64 * _cfg.PriceScale);
-                    long tpDelta = Math.Max(minTpDelta, (long)Math.Round(metaModel.Metadata.K1Tp * atrRaw));
-                    long slDelta = Math.Max(_cfg.TickSizeRaw * 2, (long)Math.Round(metaModel.Metadata.K2Sl * atrRaw));
-
-                    if (pe.Side == Side.Bid)
-                    {
-                        tpPriceRaw = pe.LimitPriceRaw + tpDelta;
-                        slPriceRaw = Math.Max(_cfg.TickSizeRaw, pe.LimitPriceRaw - slDelta);
-                    }
-                    else
-                    {
-                        tpPriceRaw = Math.Max(_cfg.TickSizeRaw, pe.LimitPriceRaw - tpDelta);
-                        slPriceRaw = pe.LimitPriceRaw + slDelta;
-                    }
-
+                    SetupBarriers(pe.LimitPriceRaw, pe.Side, pe.Atr12F64, metaModel.Metadata, out tpPriceRaw, out slPriceRaw);
                     barsHeld = 0;
                     pendingEntry = null;
                 }
@@ -132,7 +151,6 @@ public sealed class TradesOnlyReplayRunner
                 Side exitSide = isLong ? Side.Ask : Side.Bid;
                 long exitQty = Math.Abs(accounting.NetPositionRaw);
 
-                // 2a. Stop Loss (immediate Taker Market + slippage)
                 bool hitSl = isLong ? (tradePx <= slPriceRaw) : (tradePx >= slPriceRaw);
                 if (hitSl)
                 {
@@ -145,7 +163,6 @@ public sealed class TradesOnlyReplayRunner
                     cooldownUntilNs = nowNs + _sim.Execution.CooldownAfterExitNs;
                     CheckKillSwitch(accounting, tradePx, ref killSwitch);
                 }
-                // 2b. Vertical Timeout passive Maker exit or Taker fallback after 15s
                 else if (pendingTimeoutMaker.HasValue)
                 {
                     var ptm = pendingTimeoutMaker.Value;
@@ -161,7 +178,6 @@ public sealed class TradesOnlyReplayRunner
                     }
                     else if (nowNs >= ptm.TsExpiresNs)
                     {
-                        // Fallback to Taker Market + slippage
                         long fillPx = ApplyTakerSlippage(exitSide, tradePx);
                         accounting.ApplyFill(
                             nextOrderId++, exitSide, OrderType.Market, isMaker: false,
@@ -171,7 +187,6 @@ public sealed class TradesOnlyReplayRunner
                         CheckKillSwitch(accounting, tradePx, ref killSwitch);
                     }
                 }
-                // 2c. Take Profit (Trade-Through Maker Limit)
                 else if (IsTradeThrough(exitSide, tpPriceRaw, tradePx))
                 {
                     accounting.ApplyFill(
@@ -214,7 +229,6 @@ public sealed class TradesOnlyReplayRunner
                     continue;
                 }
 
-                // Entry evaluation only when flat, no pending entry, not locked, and PrimarySignal != 0
                 if (pendingEntry.HasValue || killSwitch || nowNs < cooldownUntilNs) continue;
                 if (_sim.Risk.MaxConsecutiveStops > 0 && consecutiveStops >= _sim.Risk.MaxConsecutiveStops) continue;
                 if (bar.PrimarySignal == 0) continue;
@@ -224,28 +238,45 @@ public sealed class TradesOnlyReplayRunner
                 if (probTp < _barCfg.MetaProbThreshold) continue;
 
                 Side entrySide = bar.PrimarySignal > 0 ? Side.Bid : Side.Ask;
-                long limitPx = entrySide == Side.Bid
-                    ? Math.Max(_cfg.TickSizeRaw, bar.CloseRaw - _cfg.TickSizeRaw)
-                    : bar.CloseRaw + _cfg.TickSizeRaw;
-
                 long entryJitter = _cfg.JitterNs > 0 ? rng.NextInt64Inclusive(_cfg.JitterNs) : 0;
                 long entryDec = bar.TsVisibleNs;
                 long entryRel = entryDec + _cfg.OrderLatencyNs + entryJitter;
 
-                pendingEntry = new PendingMakerOrder(
-                    nextOrderId++,
-                    entrySide,
-                    limitPx,
-                    _cfg.OrderQtyRaw,
-                    entryDec,
-                    entryRel,
-                    entryRel + _barCfg.MakerEntryTtlNs,
-                    ExitReason.Entry,
-                    bar.Atr12F64);
+                if (_entryMode == EntryExecMode.TakerMarket)
+                {
+                    pendingEntry = new PendingMakerOrder(
+                        nextOrderId++,
+                        entrySide,
+                        bar.CloseRaw,
+                        _cfg.OrderQtyRaw,
+                        entryDec,
+                        entryRel,
+                        long.MaxValue,
+                        ExitReason.Entry,
+                        bar.Atr12F64,
+                        IsTakerMarket: true);
+                }
+                else
+                {
+                    long limitPx = entrySide == Side.Bid
+                        ? Math.Max(_cfg.TickSizeRaw, bar.CloseRaw - _cfg.TickSizeRaw)
+                        : bar.CloseRaw + _cfg.TickSizeRaw;
+
+                    pendingEntry = new PendingMakerOrder(
+                        nextOrderId++,
+                        entrySide,
+                        limitPx,
+                        _cfg.OrderQtyRaw,
+                        entryDec,
+                        entryRel,
+                        entryRel + _barCfg.MakerEntryTtlNs,
+                        ExitReason.Entry,
+                        bar.Atr12F64,
+                        IsTakerMarket: false);
+                }
             }
         }
 
-        // Flush final mark-to-market snapshot
         if (tradesCount > 0)
         {
             var last = trades[^1];
@@ -261,6 +292,28 @@ public sealed class TradesOnlyReplayRunner
             accounting.MaxDrawdownBps);
 
         return (summary, accounting);
+    }
+
+    private void SetupBarriers(long entryPx, Side entrySide, double atr12F64, ModelMetadata meta, out long tpPriceRaw, out long slPriceRaw)
+    {
+        double rtCostFrac = _cfg.FeeModel == FeeModel.PercentagePpm
+            ? (2.0 * _cfg.TakerFeePpm) / 1_000_000.0
+            : 0.0004;
+        long minTpDelta = (long)Math.Ceiling(entryPx * (3.0 * rtCostFrac));
+        long atrRaw = (long)Math.Round(atr12F64 * _cfg.PriceScale);
+        long tpDelta = Math.Max(minTpDelta, (long)Math.Round(meta.K1Tp * atrRaw));
+        long slDelta = Math.Max(_cfg.TickSizeRaw * 2, (long)Math.Round(meta.K2Sl * atrRaw));
+
+        if (entrySide == Side.Bid)
+        {
+            tpPriceRaw = entryPx + tpDelta;
+            slPriceRaw = Math.Max(_cfg.TickSizeRaw, entryPx - slDelta);
+        }
+        else
+        {
+            tpPriceRaw = Math.Max(_cfg.TickSizeRaw, entryPx - tpDelta);
+            slPriceRaw = entryPx + slDelta;
+        }
     }
 
     private void CheckKillSwitch(AccountingEngine accounting, long markPx, ref bool killSwitch)

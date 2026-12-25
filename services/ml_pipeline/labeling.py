@@ -85,28 +85,35 @@ def apply_dollar_bar_meta_labeling(
     k1_tp: float = 2.0,
     k2_sl: float = 1.0,
     vertical_bars: int = 4,
+    entry_exec_mode: str = "maker_trade_through",
+    maker_entry_ttl_s: int = 120,
+    taker_slippage_bps: int = 2,
 ) -> pl.DataFrame:
     """
-    Rota A Meta-Labeling with exact tick-level intra-bar disambiguation:
+    Rota A Meta-Labeling aligned 1:1 with TradesOnlyReplayRunner (zero phantom trades):
       - Evaluates only candidate bars where primary_signal != 0 (+1 Long, -1 Short).
-      - TP = entry +/- max(3 * round_trip_cost, k1_tp * ATR_12)
-      - SL = entry -/+ k2_sl * ATR_12
-      - Vertical Barrier = ts_close_ns of bar[i + vertical_bars]
-      - Scans real ticks in raw/trades using np.searchsorted to determine with exactness
-        whether SL hit BEFORE TP (trade-through on TP), producing binary meta_label:
-          1 = primary signal hit net-of-cost TP first (or positive vertical exit > 2x cost)
-          0 = hit SL or non-profitable timeout
+      - Entry verification on real ticks:
+          * maker_trade_through: checks if a real trade prints strictly better than limit_px
+            (px < close - tick for long, px > close + tick for short) within maker_entry_ttl_s.
+            If NOT filled -> entry_filled=False (excluded from Meta-Model training!).
+          * taker_market: fills on first real trade >= ts_release + taker_slippage_bps.
+      - TP = actual_entry +/- max(3 * round_trip_cost, k1_tp * ATR_12)
+      - SL = actual_entry -/+ k2_sl * ATR_12
+      - Scans real ticks after actual fill timestamp to disambiguate SL vs TP exactly.
     """
     n = bars_df.height
     if n == 0:
         return bars_df.with_columns(
             pl.lit(0, dtype=pl.Int8).alias("meta_label"),
+            pl.lit(False, dtype=pl.Boolean).alias("entry_filled"),
             pl.lit(0, dtype=pl.Int64).alias("t_barrier_ns"),
         )
 
     ps = int(inst_cfg["price_scale"])
     tick = int(inst_cfg["tick_size_raw"])
+    order_lat_ns = int(inst_cfg.get("order_latency_ms", 25)) * 1_000_000
     rt_cost = estimate_round_trip_cost(inst_cfg)
+    ttl_ns = maker_entry_ttl_s * 1_000_000_000
 
     ts_close = bars_df["ts_close_ns"].to_numpy()
     ts_vis = bars_df["ts_visible_ns"].to_numpy()
@@ -115,6 +122,7 @@ def apply_dollar_bar_meta_labeling(
     primary = bars_df["primary_signal"].to_numpy()
 
     meta_labels = np.zeros(n, dtype=np.int8)
+    entry_filled = np.zeros(n, dtype=np.bool_)
     t_barrier = np.copy(ts_close)
 
     for i in range(n):
@@ -122,14 +130,39 @@ def apply_dollar_bar_meta_labeling(
         if sig == 0:
             continue
 
-        entry_px = int(close_raw[i])
-        if entry_px <= 0:
+        bar_close_px = int(close_raw[i])
+        if bar_close_px <= 0:
             continue
 
+        release_ns = int(ts_vis[i]) + order_lat_ns
         end_bar_idx = min(n - 1, i + vertical_bars)
         deadline_ns = int(ts_close[end_bar_idx])
-        start_ns = int(ts_vis[i])
 
+        # Step 1: Verify actual entry fill on real ticks
+        if entry_exec_mode == "taker_market":
+            idx_rel = int(np.searchsorted(trades_ts_ns, release_ns, side="left"))
+            if idx_rel >= len(trades_ts_ns) or int(trades_ts_ns[idx_rel]) > deadline_ns:
+                continue
+            ref_px = int(trades_price_raw[idx_rel])
+            slip = max(tick, int(math.ceil(ref_px * taker_slippage_bps / 10_000.0)))
+            entry_px = ref_px + slip if sig > 0 else max(tick, ref_px - slip)
+            fill_idx = idx_rel + 1
+            entry_filled[i] = True
+        else:
+            limit_px = max(tick, bar_close_px - tick) if sig > 0 else bar_close_px + tick
+            lo_e = int(np.searchsorted(trades_ts_ns, release_ns, side="left"))
+            hi_e = int(np.searchsorted(trades_ts_ns, release_ns + ttl_ns, side="right"))
+            if lo_e >= hi_e:
+                continue
+            e_px = trades_price_raw[lo_e:hi_e]
+            hits = np.flatnonzero(e_px < limit_px) if sig > 0 else np.flatnonzero(e_px > limit_px)
+            if len(hits) == 0:
+                continue  # Unfilled phantom trade -> excluded!
+            fill_idx = lo_e + int(hits[0]) + 1
+            entry_px = limit_px
+            entry_filled[i] = True
+
+        # Step 2: Evaluate Triple Barrier on real ticks strictly AFTER fill_idx
         min_tp_delta = int(math.ceil(entry_px * (3.0 * rt_cost)))
         atr_raw = int(round(float(atr12[i]) * ps))
         tp_delta = max(min_tp_delta, int(round(k1_tp * atr_raw)))
@@ -142,17 +175,14 @@ def apply_dollar_bar_meta_labeling(
             tp_px = max(tick, entry_px - tp_delta)
             sl_px = entry_px + sl_delta
 
-        lo = int(np.searchsorted(trades_ts_ns, start_ns, side="left"))
         hi = int(np.searchsorted(trades_ts_ns, deadline_ns, side="right"))
-
         lbl = 0
         hit_ts = deadline_ns
 
-        if lo < hi:
-            win_px = trades_price_raw[lo:hi]
-            win_ts = trades_ts_ns[lo:hi]
+        if fill_idx < hi:
+            win_px = trades_price_raw[fill_idx:hi]
+            win_ts = trades_ts_ns[fill_idx:hi]
             if sig > 0:
-                # Strict trade-through for TP (px > tp_px), immediate touch for SL (px <= sl_px)
                 tp_hits = np.flatnonzero(win_px > tp_px)
                 sl_hits = np.flatnonzero(win_px <= sl_px)
             else:
@@ -169,7 +199,6 @@ def apply_dollar_bar_meta_labeling(
                 lbl = 0
                 hit_ts = int(win_ts[first_sl])
             else:
-                # Vertical timeout: profitable only if net of round-trip cost
                 final_px = int(win_px[-1])
                 ret = (final_px - entry_px) / entry_px if sig > 0 else (entry_px - final_px) / entry_px
                 lbl = 1 if ret > (1.5 * rt_cost) else 0
@@ -180,6 +209,7 @@ def apply_dollar_bar_meta_labeling(
 
     return bars_df.with_columns(
         pl.Series("meta_label", meta_labels, dtype=pl.Int8),
+        pl.Series("entry_filled", entry_filled, dtype=pl.Boolean),
         pl.Series("t_barrier_ns", t_barrier, dtype=pl.Int64),
     )
 
