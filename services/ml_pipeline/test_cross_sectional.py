@@ -155,3 +155,42 @@ def test_oos_vault_guard_cross_sectional():
             run_id="t_cs_oos",
             unlock_oos=False,
         )
+
+
+def test_rebalance_cadence_and_1x_gross_cap():
+    """Verifies gross_leverage=1.0x (0.5x Long / 0.5x Short) and zero turnover/cost on non-rebalance days."""
+    cfg = CrossSectionalConfig(
+        factor="momentum_14d",
+        top_n=2,
+        buffer_n=2,
+        top_liquid_k=10,
+        min_history_days=15,
+        vol_lookback=5,
+        gross_leverage=1.0,
+        max_weight_per_asset=0.25,
+        rebal_days=3,
+        fee_rate_per_side=0.0005,
+        slip_rate_per_side=0.0005,
+    )
+    start_dt = dt.datetime(2023, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+    candles, funding = {}, {}
+    for name, drift in [("A1", 1.012), ("A2", 1.008), ("B1", 0.992), ("B2", 0.988)]:
+        px = [100.0]
+        for d in range(1, 30):
+            px.append(px[-1] * drift * (1.002 if d % 2 == 0 else 0.998))
+        candles[name] = _make_daily(start_dt, px)
+        funding[name] = _empty_funding()
+
+    eq_df, _ = run_cross_sectional_backtest(
+        candles, funding, dt.date(2023, 1, 21), dt.date(2023, 1, 27), cfg, run_id="t_cs_rb3"
+    )
+    assert eq_df.height == 7
+    # Day 0 (step 0): rebalances to <= 1.0x gross
+    assert float(eq_df["gross_leverage"][0]) <= 1.0001
+    assert float(eq_df["day_turnover_frac"][0]) > 0.0
+    # Days 1 & 2 (non-rebalance): strictly zero turnover and zero cost
+    assert float(eq_df["day_turnover_frac"][1]) == pytest.approx(0.0, abs=1e-12)
+    assert float(eq_df["day_cost_usd"][1]) == pytest.approx(0.0, abs=1e-12)
+    assert float(eq_df["day_turnover_frac"][2]) == pytest.approx(0.0, abs=1e-12)
+    assert float(eq_df["day_cost_usd"][2]) == pytest.approx(0.0, abs=1e-12)
+

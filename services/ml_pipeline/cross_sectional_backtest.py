@@ -40,25 +40,47 @@ class CrossSectionalConfig:
     top_liquid_k: int = 20
     min_history_days: int = 30
     vol_lookback: int = 20
-    max_weight_per_asset: float = 0.20  # 20% max per asset per leg
+    gross_leverage: float = 2.0         # 2.0x = 1.0x Long / 1.0x Short; 1.0x = 0.5x Long / 0.5x Short
+    max_weight_per_asset: float = 0.20  # max weight per asset (e.g. 0.20 for 2.0x gross, 0.10 for 1.0x gross)
+    rebal_days: int = 1                 # rebalance cadence in calendar days (1, 3, 7)
     fee_rate_per_side: float = 0.0005   # Taker 5 bps | Maker 2 bps
     slip_rate_per_side: float = 0.0005  # Taker 5 bps | Maker 2 bps
 
 
-def make_cs_config(factor: str, cost_mode: str) -> CrossSectionalConfig:
+def make_cs_config(
+    factor: str,
+    cost_mode: str,
+    gross_leverage: float = 2.0,
+    max_weight_per_asset: float = 0.20,
+    rebal_days: int = 1,
+) -> CrossSectionalConfig:
     if cost_mode == "taker":
-        return CrossSectionalConfig(factor=factor, fee_rate_per_side=0.0005, slip_rate_per_side=0.0005)
+        return CrossSectionalConfig(
+            factor=factor,
+            gross_leverage=gross_leverage,
+            max_weight_per_asset=max_weight_per_asset,
+            rebal_days=rebal_days,
+            fee_rate_per_side=0.0005,
+            slip_rate_per_side=0.0005,
+        )
     if cost_mode == "maker":
-        return CrossSectionalConfig(factor=factor, fee_rate_per_side=0.0002, slip_rate_per_side=0.0002)
+        return CrossSectionalConfig(
+            factor=factor,
+            gross_leverage=gross_leverage,
+            max_weight_per_asset=max_weight_per_asset,
+            rebal_days=rebal_days,
+            fee_rate_per_side=0.0002,
+            slip_rate_per_side=0.0002,
+        )
     raise ValueError(f"Unknown cost_mode: {cost_mode}")
 
 
-def _inv_vol_leg_weights(selected: List[str], vols: Dict[str, float], max_w: float) -> Dict[str, float]:
-    if not selected:
+def _inv_vol_leg_weights(selected: List[str], vols: Dict[str, float], max_w: float, leg_budget: float = 1.0) -> Dict[str, float]:
+    if not selected or leg_budget <= 0:
         return {}
     inv = {s: 1.0 / max(vols[s], 1e-6) for s in selected}
     tot = sum(inv.values())
-    w = {s: min(max_w, inv[s] / tot) for s in selected}
+    w = {s: min(max_w, leg_budget * (inv[s] / tot)) for s in selected}
     return w
 
 
@@ -165,78 +187,85 @@ def run_cross_sectional_backtest(
 
     cost_per_side = cfg.fee_rate_per_side + cfg.slip_rate_per_side
 
-    for idx_t in eval_indices:
+    leg_budget = cfg.gross_leverage / 2.0
+    rebal_every = max(1, int(cfg.rebal_days))
+
+    for step_idx, idx_t in enumerate(eval_indices):
         ts_open = int(dates[idx_t])
         ts_close = ts_open + DAY_NS
         prev_t = idx_t - 1
 
-        # 1. Decide target weights strictly from prev_t (zero lookahead!)
-        target_weights = np.zeros(n_syms, dtype=np.float64)
-        if prev_t >= 0:
-            # Eligible assets at prev_t: >= min_history_days, valid score & vol20 & liq30, valid open/close on idx_t
-            elig_liq: List[Tuple[float, str]] = []
-            for j, sym in enumerate(symbols):
-                if (
-                    hist_cnt_m[prev_t, j] >= cfg.min_history_days
-                    and not np.isnan(liq30_m[prev_t, j])
-                    and not np.isnan(score_m[prev_t, j])
-                    and not np.isnan(vol20_m[prev_t, j])
-                    and vol20_m[prev_t, j] > 1e-6
-                    and not np.isnan(open_m[idx_t, j])
-                    and not np.isnan(close_m[idx_t, j])
-                    and open_m[idx_t, j] > 0
-                ):
-                    elig_liq.append((liq30_m[prev_t, j], sym))
+        # 1. Decide target weights strictly from prev_t on rebalance days (zero lookahead!)
+        is_rebal_day = (step_idx % rebal_every) == 0
+        if not is_rebal_day:
+            target_weights = curr_weights.copy()
+        else:
+            target_weights = np.zeros(n_syms, dtype=np.float64)
+            if prev_t >= 0:
+                # Eligible assets at prev_t: >= min_history_days, valid score & vol20 & liq30, valid open/close on idx_t
+                elig_liq: List[Tuple[float, str]] = []
+                for j, sym in enumerate(symbols):
+                    if (
+                        hist_cnt_m[prev_t, j] >= cfg.min_history_days
+                        and not np.isnan(liq30_m[prev_t, j])
+                        and not np.isnan(score_m[prev_t, j])
+                        and not np.isnan(vol20_m[prev_t, j])
+                        and vol20_m[prev_t, j] > 1e-6
+                        and not np.isnan(open_m[idx_t, j])
+                        and not np.isnan(close_m[idx_t, j])
+                        and open_m[idx_t, j] > 0
+                    ):
+                        elig_liq.append((liq30_m[prev_t, j], sym))
 
-            # Point-in-Time Top K liquid universe
-            elig_liq.sort(key=lambda x: (-x[0], x[1]))
-            top_k_syms = [s for _, s in elig_liq[: cfg.top_liquid_k]]
+                # Point-in-Time Top K liquid universe
+                elig_liq.sort(key=lambda x: (-x[0], x[1]))
+                top_k_syms = [s for _, s in elig_liq[: cfg.top_liquid_k]]
 
-            if len(top_k_syms) >= 2 * cfg.top_n:
-                scored = [(score_m[prev_t, sym_to_col[s]], s) for s in top_k_syms]
-                scored.sort(key=lambda x: (-x[0], x[1]))
-                ranked_desc = [s for _, s in scored]
-                ranked_asc = list(reversed(ranked_desc))
+                if len(top_k_syms) >= 2 * cfg.top_n:
+                    scored = [(score_m[prev_t, sym_to_col[s]], s) for s in top_k_syms]
+                    scored.sort(key=lambda x: (-x[0], x[1]))
+                    ranked_desc = [s for _, s in scored]
+                    ranked_asc = list(reversed(ranked_desc))
 
-                top_buffer_set = set(ranked_desc[: cfg.buffer_n])
-                bot_buffer_set = set(ranked_asc[: cfg.buffer_n])
+                    top_buffer_set = set(ranked_desc[: cfg.buffer_n])
+                    bot_buffer_set = set(ranked_asc[: cfg.buffer_n])
 
-                # Hysteresis: keep existing Longs inside Top buffer_n, fill remaining from Top ranked_desc
-                next_longs = [s for s in ranked_desc if s in curr_longs and s in top_buffer_set][: cfg.top_n]
-                for s in ranked_desc:
-                    if len(next_longs) >= cfg.top_n:
-                        break
-                    if s not in next_longs:
-                        next_longs.append(s)
+                    # Hysteresis: keep existing Longs inside Top buffer_n, fill remaining from Top ranked_desc
+                    next_longs = [s for s in ranked_desc if s in curr_longs and s in top_buffer_set][: cfg.top_n]
+                    for s in ranked_desc:
+                        if len(next_longs) >= cfg.top_n:
+                            break
+                        if s not in next_longs:
+                            next_longs.append(s)
 
-                # Hysteresis: keep existing Shorts inside Bottom buffer_n (excluding next_longs), fill from Bottom
-                long_set = set(next_longs)
-                next_shorts = [s for s in ranked_asc if s in curr_shorts and s in bot_buffer_set and s not in long_set][: cfg.top_n]
-                for s in ranked_asc:
-                    if len(next_shorts) >= cfg.top_n:
-                        break
-                    if s not in next_shorts and s not in long_set:
-                        next_shorts.append(s)
+                    # Hysteresis: keep existing Shorts inside Bottom buffer_n (excluding next_longs), fill from Bottom
+                    long_set = set(next_longs)
+                    next_shorts = [s for s in ranked_asc if s in curr_shorts and s in bot_buffer_set and s not in long_set][: cfg.top_n]
+                    for s in ranked_asc:
+                        if len(next_shorts) >= cfg.top_n:
+                            break
+                        if s not in next_shorts and s not in long_set:
+                            next_shorts.append(s)
 
-                vols = {s: vol20_m[prev_t, sym_to_col[s]] for s in next_longs + next_shorts}
-                w_long = _inv_vol_leg_weights(next_longs, vols, cfg.max_weight_per_asset)
-                w_short = _inv_vol_leg_weights(next_shorts, vols, cfg.max_weight_per_asset)
+                    vols = {s: vol20_m[prev_t, sym_to_col[s]] for s in next_longs + next_shorts}
+                    w_long = _inv_vol_leg_weights(next_longs, vols, cfg.max_weight_per_asset, leg_budget=leg_budget)
+                    w_short = _inv_vol_leg_weights(next_shorts, vols, cfg.max_weight_per_asset, leg_budget=leg_budget)
 
-                # Strict dollar-neutrality: match total long & short leg weights
-                sum_l = sum(w_long.values())
-                sum_s = sum(w_short.values())
-                leg_scale = min(sum_l, sum_s)
-                if leg_scale > 0:
-                    for s, wv in w_long.items():
-                        target_weights[sym_to_col[s]] = +(wv * (leg_scale / sum_l))
-                    for s, wv in w_short.items():
-                        target_weights[sym_to_col[s]] = -(wv * (leg_scale / sum_s))
+                    # Strict dollar-neutrality: match total long & short leg weights
+                    sum_l = sum(w_long.values())
+                    sum_s = sum(w_short.values())
+                    leg_scale = min(sum_l, sum_s)
+                    if leg_scale > 0:
+                        for s, wv in w_long.items():
+                            target_weights[sym_to_col[s]] = +(wv * (leg_scale / sum_l))
+                        for s, wv in w_short.items():
+                            target_weights[sym_to_col[s]] = -(wv * (leg_scale / sum_s))
 
-                curr_longs = set(next_longs)
-                curr_shorts = set(next_shorts)
-            else:
-                curr_longs.clear()
-                curr_shorts.clear()
+                    curr_longs = set(next_longs)
+                    curr_shorts = set(next_shorts)
+                else:
+                    curr_longs.clear()
+                    curr_shorts.clear()
 
         # 2. Execute rebalance delta at open[idx_t]
         delta_w = np.abs(target_weights - curr_weights)
@@ -381,12 +410,20 @@ def evaluate_cs_run(
     rets = np.diff(np.concatenate(([initial_equity], eq_val))) / np.maximum(np.concatenate(([initial_equity], eq_val[:-1])), 1e-9)
     dsr_stats = compute_dsr_1d(rets, n_trials)
 
-    periods = [
-        ("2022", dt.datetime(2022, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2023", dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2024", dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2025-H1", dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc)),
-    ]
+    is_oos_window = len(eq_ts) > 0 and int(eq_ts[0]) >= int(dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc).timestamp() * 1e9)
+    if is_oos_window:
+        periods = [
+            ("2025-H2", dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2026-H1", dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)),
+            ("2026-H2", dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc), dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc)),
+        ]
+    else:
+        periods = [
+            ("2022", dt.datetime(2022, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2023", dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2024", dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2025-H1", dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc)),
+        ]
     annual: Dict[str, Any] = {}
     prev_eq = initial_equity
     for label, d_s, d_e in periods:
@@ -454,10 +491,15 @@ def load_cs_universe(data_dir: Path) -> Tuple[Dict[str, pl.DataFrame], Dict[str,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Cross-Sectional Market-Neutral L/S Backtester (Dev Report)")
+    parser = argparse.ArgumentParser(description="Cross-Sectional Market-Neutral L/S Backtester")
     parser.add_argument("--start-date", default="2022-01-01")
     parser.add_argument("--end-date", default="2025-06-30")
     parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--factors", default="momentum_14d,reversion_3d")
+    parser.add_argument("--gross-leverage", type=float, default=2.0)
+    parser.add_argument("--max-weight", type=float, default=0.20)
+    parser.add_argument("--rebal-days", default="1", help="Comma-separated rebalance cadences, e.g. 1,3,7")
+    parser.add_argument("--output-json", default="data/models/cross_sectional_dev_report.json")
     parser.add_argument("--unlock-oos", action="store_true")
     parser.add_argument("--no-increment-trials", action="store_true")
     args = parser.parse_args()
@@ -469,26 +511,48 @@ def main() -> int:
     n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
 
     candles, funding = load_cs_universe(data_dir)
-    v1_eq_path = data_dir / "results" / "run_id=dev_spot1d_n20_t40" / "equity_curve.parquet"
+    is_oos = d0 >= OOS_LOCK_DATE
+    v1_eq_path = (
+        data_dir / "results" / "run_id=oos_spot1d_n20_t40" / "equity_curve.parquet"
+        if is_oos
+        else data_dir / "results" / "run_id=dev_spot1d_n20_t40" / "equity_curve.parquet"
+    )
 
-    out: Dict[str, Any] = {"universe_size": len(candles), "window": f"{d0}..{d1}", "runs": {}}
-    for factor in ["momentum_14d", "reversion_3d"]:
-        for cost_mode in ["taker", "maker"]:
-            if not args.no_increment_trials:
-                n_trials += 1
-                tc_path.parent.mkdir(parents=True, exist_ok=True)
-                tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
-            cfg = make_cs_config(factor, cost_mode)
-            rid = f"dev_cs_{factor}_{cost_mode}"
-            eq_df, meta = run_cross_sectional_backtest(
-                candles, funding, d0, d1, cfg, run_id=rid, unlock_oos=args.unlock_oos
-            )
-            res_dir = data_dir / "results" / f"run_id={rid}"
-            res_dir.mkdir(parents=True, exist_ok=True)
-            eq_df.write_parquet(res_dir / "equity_curve.parquet", compression="zstd")
-            out["runs"][f"{factor}_{cost_mode}"] = evaluate_cs_run(eq_df, meta, n_trials, v1_eq_path)
+    factors = [f.strip() for f in args.factors.split(",") if f.strip()]
+    rebal_list = [int(x.strip()) for x in args.rebal_days.split(",") if x.strip()]
+    prefix = "oos" if is_oos else "dev"
 
-    out_file = data_dir / "models" / "cross_sectional_dev_report.json"
+    out: Dict[str, Any] = {
+        "universe_size": len(candles),
+        "window": f"{d0}..{d1}",
+        "gross_leverage": args.gross_leverage,
+        "max_weight_per_asset": args.max_weight,
+        "runs": {},
+    }
+    for factor in factors:
+        for rb in rebal_list:
+            for cost_mode in ["taker", "maker"]:
+                if not args.no_increment_trials:
+                    n_trials += 1
+                    tc_path.parent.mkdir(parents=True, exist_ok=True)
+                    tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
+                cfg = make_cs_config(
+                    factor,
+                    cost_mode,
+                    gross_leverage=args.gross_leverage,
+                    max_weight_per_asset=args.max_weight,
+                    rebal_days=rb,
+                )
+                rid = f"{prefix}_cs_{factor}_g{int(round(args.gross_leverage * 10))}_rb{rb}_{cost_mode}"
+                eq_df, meta = run_cross_sectional_backtest(
+                    candles, funding, d0, d1, cfg, run_id=rid, unlock_oos=args.unlock_oos
+                )
+                res_dir = data_dir / "results" / f"run_id={rid}"
+                res_dir.mkdir(parents=True, exist_ok=True)
+                eq_df.write_parquet(res_dir / "equity_curve.parquet", compression="zstd")
+                out["runs"][f"{factor}_rb{rb}_{cost_mode}"] = evaluate_cs_run(eq_df, meta, n_trials, v1_eq_path)
+
+    out_file = Path(args.output_json)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))
