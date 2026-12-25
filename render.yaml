@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: quant-matching-lab-paper-live
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: oregon
+    healthCheckPath: /api/overview
+    envVars:
+      - key: PAPER_LIVE_DATA_DIR
+        value: /app/data/cloud_runner
+      - key: ENABLE_CROSS_SECTIONAL
+        value: "false"
+    disk:
+      name: paper-live-sqlite
+      mountPath: /app/data/cloud_runner
+      sizeGB: 1

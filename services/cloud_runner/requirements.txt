@@ -1,0 +1,5 @@
+fastapi==0.168.5
+uvicorn[standard]==0.58.0
+apscheduler==3.11.4
+httpx==0.29.0
+numpy>=2.0.0

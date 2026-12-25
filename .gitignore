@@ -19,4 +19,13 @@ run/
 *.parquet
 *.onnx
 *.zip
+*.csv
 *.csv.gz
+*.db
+*.sqlite*
+
+# Cloud Runner runtime DB & Frontend build artifacts
+data/cloud_runner/
+frontend/node_modules/
+frontend/dist/
+

@@ -1,0 +1,16 @@
+services:
+  quant-paper-live:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quant-matching-lab-paper-live
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - PAPER_LIVE_DATA_DIR=/app/data/cloud_runner
+      - FRONTEND_DIST_DIR=/app/frontend/dist
+      - ENABLE_CROSS_SECTIONAL=false
+    volumes:
+      - ./data/cloud_runner:/app/data/cloud_runner

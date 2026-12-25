@@ -184,6 +184,7 @@ def fetch_funding_8h(inst_id: str, start_ms: int, end_exclusive_ms: int, sleep_s
     min_okx_ms = (min(r[0] for r in rows) // 1_000_000) if rows else end_exclusive_ms
     if min_okx_ms > start_ms + 24 * 3600 * 1000:
         b_sym = inst_id.replace("-USDT-SWAP", "USDT")
+        b_sym = {"SHIBUSDT": "1000SHIBUSDT", "PEPEUSDT": "1000PEPEUSDT"}.get(b_sym, b_sym)
         d0 = dt.datetime.fromtimestamp(start_ms / 1000.0, tz=dt.timezone.utc).date()
         d1 = dt.datetime.fromtimestamp((min_okx_ms - 1) / 1000.0, tz=dt.timezone.utc).date()
         y, m = d0.year, d0.month
