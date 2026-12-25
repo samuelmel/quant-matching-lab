@@ -429,11 +429,13 @@ def evaluate_cash_carry(
     decomp: Dict[str, Any],
     n_trials: int,
     initial_equity: float = 10_000.0,
+    periods: Optional[List[Tuple[str, dt.datetime, dt.datetime]]] = None,
 ) -> Dict[str, Any]:
     eq_ts = eq_df["ts_ns"].to_numpy()
     eq_val = eq_df["total_equity"].to_numpy()
     dd_arr = eq_df["drawdown_pct"].to_numpy()
     exp_arr = eq_df["exposure_pct"].to_numpy()
+    ub_arr = eq_df["unrealized_basis_pnl"].to_numpy()
 
     final_eq = float(eq_val[-1]) if len(eq_val) > 0 else initial_equity
     total_ret_pct = (final_eq / initial_equity - 1.0) * 100.0
@@ -469,13 +471,13 @@ def evaluate_cash_carry(
         prev_eq = eq_l
     pct_pos_months = 100.0 * sum(1 for _, r in m_rets if r > 0.0) / max(1, len(m_rets))
 
-    # Annual breakdown (2022, 2023, 2024, 2025-H1)
-    periods = [
-        ("2022", dt.datetime(2022, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2023", dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2024", dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)),
-        ("2025-H1", dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc)),
-    ]
+    if periods is None:
+        periods = [
+            ("2022", dt.datetime(2022, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2023", dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2024", dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2025-H1", dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc)),
+        ]
     annual: Dict[str, Any] = {}
     prev_p_eq = initial_equity
     for label, d_s, d_e in periods:
@@ -524,6 +526,8 @@ def evaluate_cash_carry(
         "max_drawdown_pct": round(max_dd_pct, 2),
         "calmar_ratio": round(calmar, 4),
         "avg_exposure_pct": round(avg_exp_pct, 2),
+        "min_unrealized_basis_usd": round(float(ub_arr.min()), 2) if len(ub_arr) > 0 else 0.0,
+        "max_unrealized_basis_usd": round(float(ub_arr.max()), 2) if len(ub_arr) > 0 else 0.0,
         **dsr_stats,
         "monthly_regularity": {
             "total_months": len(m_rets),
@@ -532,7 +536,7 @@ def evaluate_cash_carry(
         },
         "pnl_decomposition": decomp,
         "turnover": {"entries": entries_n, "exits": exits_n},
-        "annual_breakdown": annual,
+        "period_breakdown": annual,
         "per_asset_breakdown": dict(sorted(per_asset.items(), key=lambda kv: kv[1]["net_closed_usd"], reverse=True)),
     }
 
@@ -586,12 +590,16 @@ def evaluate_correlation_and_combined_with_v1(
         peaks = np.maximum.accumulate(eq_arr)
         mdd = float(np.max(100.0 * (peaks - eq_arr) / np.maximum(peaks, 1e-9)))
         sr = (float(np.mean(rets)) / float(np.std(rets, ddof=1))) * math.sqrt(365.0) if np.std(rets, ddof=1) > 0 else 0.0
+        down = rets[rets < 0.0]
+        down_std = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 0.0
+        sortino = (float(np.mean(rets)) / down_std) * math.sqrt(365.0) if down_std > 0 else 0.0
         return {
             "final_equity_usd": round(float(eq_arr[-1]), 2),
             "total_return_pct": round(tot_ret, 2),
             "cagr_pct": round(cagr, 2),
             "max_drawdown_pct": round(mdd, 2),
             "sharpe_annualized": round(sr, 4),
+            "sortino_annualized": round(sortino, 4),
             "calmar_ratio": round(cagr / mdd, 4) if mdd > 0 else 0.0,
         }
 
@@ -614,7 +622,7 @@ def load_basis_basket(symbols: List[str], data_dir: Path) -> Dict[str, pl.DataFr
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="OKX Delta-Neutral Cash & Carry Backtester (Dev Report: Taker vs Maker)")
+    parser = argparse.ArgumentParser(description="OKX Delta-Neutral Cash & Carry Backtester (Dev & OOS Single-Shot)")
     parser.add_argument("--symbols", default=",".join(DEFAULT_BASKET))
     parser.add_argument("--start-date", default="2022-01-01")
     parser.add_argument("--end-date", default="2025-06-30")
@@ -625,14 +633,26 @@ def main() -> int:
 
     d0 = dt.date.fromisoformat(args.start_date)
     d1 = dt.date.fromisoformat(args.end_date)
+    is_oos = d0 >= OOS_LOCK_DATE
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
     data_dir = Path(args.data_dir)
     tc_path = data_dir / "models" / "trials_counter.json"
     n_trials = int(json.loads(tc_path.read_text()).get("n_trials", 1)) if tc_path.exists() else 1
 
     basis_map = load_basis_basket(symbols, data_dir)
-    v1_eq_path = data_dir / "results" / "run_id=dev_spot1d_n20_t40" / "equity_curve.parquet"
+    v1_run = "oos_spot1d_n20_t40" if is_oos else "dev_spot1d_n20_t40"
+    v1_eq_path = data_dir / "results" / f"run_id={v1_run}" / "equity_curve.parquet"
+    periods = (
+        [
+            ("2025-H2", dt.datetime(2025, 7, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)),
+            ("2026-H1", dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)),
+            ("2026-H2", dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc), dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc)),
+        ]
+        if is_oos
+        else None
+    )
 
+    prefix = "oos" if is_oos else "dev"
     results: Dict[str, Any] = {}
     for mode in ["taker", "maker"]:
         if not args.no_increment_trials:
@@ -641,7 +661,7 @@ def main() -> int:
             tc_path.write_text(json.dumps({"n_trials": n_trials}, indent=2) + "\n")
 
         cfg = make_cost_config(mode)
-        rid = f"dev_cash_carry_{mode}_ma21_in12_out2"
+        rid = f"{prefix}_cash_carry_{mode}_ma21_in12_out2"
         f_df, e_df, decomp = run_cash_carry_backtest(basis_map, d0, d1, cfg, run_id=rid, unlock_oos=args.unlock_oos)
 
         out_dir = data_dir / "results" / f"run_id={rid}"
@@ -649,11 +669,11 @@ def main() -> int:
         f_df.write_parquet(out_dir / "fills.parquet", compression="zstd")
         e_df.write_parquet(out_dir / "equity_curve.parquet", compression="zstd")
 
-        rep = evaluate_cash_carry(f_df, e_df, decomp, n_trials=n_trials, initial_equity=cfg.initial_equity)
+        rep = evaluate_cash_carry(f_df, e_df, decomp, n_trials=n_trials, initial_equity=cfg.initial_equity, periods=periods)
         corr_comb = evaluate_correlation_and_combined_with_v1(e_df, v1_eq_path, initial_equity=cfg.initial_equity)
         results[mode] = {"run_id": rid, "report": rep, "v1_correlation_and_combined": corr_comb}
 
-    out_file = data_dir / "models" / "cash_carry_dev_report.json"
+    out_file = data_dir / "models" / f"cash_carry_{prefix}_report.json"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))

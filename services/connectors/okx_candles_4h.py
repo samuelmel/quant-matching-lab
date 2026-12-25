@@ -180,11 +180,12 @@ def fetch_funding_8h(inst_id: str, start_ms: int, end_exclusive_ms: int, sleep_s
         cursor_after = oldest_ts
         time.sleep(sleep_s)
 
-    # 2. If OKX REST returned empty/incomplete due to retention limit, backfill from Binance Vision USD-M archive
-    if len(rows) < 50:
+    # 2. If OKX REST left a gap after start_ms (due to ~3-month REST retention), backfill missing range from Binance Vision
+    min_okx_ms = (min(r[0] for r in rows) // 1_000_000) if rows else end_exclusive_ms
+    if min_okx_ms > start_ms + 24 * 3600 * 1000:
         b_sym = inst_id.replace("-USDT-SWAP", "USDT")
         d0 = dt.datetime.fromtimestamp(start_ms / 1000.0, tz=dt.timezone.utc).date()
-        d1 = dt.datetime.fromtimestamp((end_exclusive_ms - 1) / 1000.0, tz=dt.timezone.utc).date()
+        d1 = dt.datetime.fromtimestamp((min_okx_ms - 1) / 1000.0, tz=dt.timezone.utc).date()
         y, m = d0.year, d0.month
         while (y, m) <= (d1.year, d1.month):
             url = f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{b_sym}/{b_sym}-fundingRate-{y:04d}-{m:02d}.zip"
